@@ -45,7 +45,7 @@ curl http://127.0.0.1:8000/health
 3. **Accounts to create:**
    - **Neon** (Postgres) — save `DATABASE_URL` in Render Environment Variables / local `.env`.
    - **Gemini** (Google AI Studio) — save `GEMINI_API_KEY`.
-   - **Google Cloud** (enable Google Sheets API + create a service account) — store the JSON key as a Render Secret File (never commit it; `*.json` is gitignored).
+   - **Google Cloud** (enable Google Sheets API + create a service account) — store the JSON key contents in `GOOGLE_SERVICE_ACCOUNT_JSON` as a Render Environment Variable / local `.env` (never commit key files; `*.json` is gitignored).
 
 ## Step 1 Done When
 
