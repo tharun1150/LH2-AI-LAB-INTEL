@@ -1,0 +1,5 @@
+fastapi==0.170.7
+uvicorn[standard]==0.58.0
+playwright==1.66.1
+pytest==9.2.0
+httpx==0.29.0
