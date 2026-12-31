@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -33,13 +34,14 @@ from app.llm_gateway import ProviderQuotaState, QuotaAwareLLMGateway
 from app.models import (
     DataSource,
     IntelligenceJob,
+    PipelineBatch,
     SheetSyncLog,
     Verdict,
 )
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.workers.outbox_worker import OutboxWorker
 from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
-from app.pipeline import IntelligenceWorker
+from app.pipeline import IntelligenceWorker, build_default_llm_gateway
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -934,3 +936,202 @@ async def test_evidence_and_pipeline_runs_tabs_upsert_and_append() -> None:
     )
     assert run_count == 1
     assert values_api.append.call_count == 2
+
+    # Second write on same cached tab skips redundant spreadsheets().get() metadata check.
+    calls_before = sheets_svc.spreadsheets.return_value.get.call_count
+    await writer.batch_append_pipeline_runs(
+        spreadsheet_id="s1",
+        worksheet_name="Pipeline Runs",
+        rows=[["BATCH-2", "RUN-2", "CMP-002", "on_demand", "completed", "completed", "completed", "completed", "completed", "completed", "t1", "t2", 8.0, ""]],
+    )
+    assert sheets_svc.spreadsheets.return_value.get.call_count == calls_before
+
+
+def test_build_default_llm_gateway_disables_inline_sleep_when_failover_exists() -> None:
+    cfg = Settings(
+        _env_file=None,
+        gemini_api_key="gem-key",
+        groq_api_key="groq-key",
+    )
+    gw = build_default_llm_gateway(cfg)
+    assert gw.provider_count >= 2
+    assert getattr(gw.primary, "_max_inline_rate_limit_wait_seconds") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_empty_queue_skips_pipeline_batch_creation(opt_db_factory) -> None:
+    settings = Settings(_env_file=None, database_url=TEST_DATABASE_URL, gemini_api_key="test-key")
+    worker = IntelligenceWorker(
+        opt_db_factory,
+        worker_id="empty-poll-worker",
+        settings=settings,
+    )
+    outcomes = await worker.run_optimized_batch(max_jobs=10)
+    assert outcomes == []
+    async with opt_db_factory() as session:
+        count = int((await session.execute(select(func.count(PipelineBatch.id)))).scalar_one())
+        assert count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_concurrent_missing_recovery_and_progressive_sheet_flush(opt_db_factory) -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url=TEST_DATABASE_URL,
+        ingestion_debounce_seconds=0,
+        intelligence_llm_batch_size=5,
+        intelligence_writeback_source_sheet=True,
+    )
+    async with opt_db_factory() as session:
+        async with session.begin():
+            src = DataSource(
+                name="Concurrent Test Sheet",
+                provider="google_sheets",
+                spreadsheet_id="sheet-conc-1",
+                worksheet_name="Sheet1",
+                range_config={"range": "A:E"},
+                status="active",
+            )
+            session.add(src)
+            await session.flush()
+            await RunRepository().enqueue_request(
+                session, source_id=src.id, trigger_type="manual", debounce_seconds=0
+            )
+
+    class _Reader:
+        async def read_snapshot(self, **kwargs) -> RawSnapshot:
+            from app.database.base import utc_now
+
+            now = utc_now()
+            return parse_sheet_values(
+                spreadsheet_id=kwargs["spreadsheet_id"],
+                worksheet_name=kwargs["worksheet_name"],
+                values=[
+                    ["Company ID", "Company", "Website"],
+                    ["C-1", "One AI", "https://one.ai"],
+                    ["C-2", "Two AI", "https://two.ai"],
+                    ["C-3", "Three AI", "https://three.ai"],
+                ],
+                source_revision="1|t1|",
+                started_read_at=now,
+                completed_read_at=now,
+                consistency_status="verified",
+            )
+
+    await ReconciliationWorker(
+        opt_db_factory, worker_id="w-conc", snapshot_reader=_Reader(), settings=settings
+    ).drain()
+    assert await OutboxWorker(opt_db_factory, worker_id="ob-conc", settings=settings).drain() == 3
+
+    class _ConcMissingJudge:
+        provider_name = "gemini"
+        provider_model = "fast-test"
+        in_flight = 0
+        max_in_flight = 0
+
+        async def evaluate_batch(self, *, batch_items, profile_version):
+            # Trigger missing-company recovery for all 3 items cleanly.
+            return LLMCallResult(
+                provider_name="gemini",
+                provider_model="fast-test",
+                provider_request_id="b-empty",
+                raw_response={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            )
+
+        async def evaluate(self, *, company_name, website, evidence_package, profile_version):
+            self.in_flight += 1
+            if self.in_flight > self.max_in_flight:
+                self.max_in_flight = self.in_flight
+            try:
+                await asyncio.sleep(0.05)
+                payload = {
+                    "is_ai_lab": True,
+                    "category": "applied_ai",
+                    "confidence": 0.9,
+                    "summary": f"{company_name} summary",
+                    "reasoning": f"{company_name} verified reasoning",
+                    "criterion_assessments": [
+                        {"criterion": "core_ai_product", "assessment": "supported", "score": 90, "evidence_ids": ["EV-001"]},
+                        {"criterion": "b2b_enterprise_readiness", "assessment": "supported", "score": 85, "evidence_ids": ["EV-001"]},
+                        {"criterion": "technical_depth", "assessment": "supported", "score": 80, "evidence_ids": ["EV-001"]},
+                        {"criterion": "market_traction", "assessment": "supported", "score": 80, "evidence_ids": ["EV-001"]},
+                    ],
+                    "follow_up_question": "SLA?",
+                    "evidence_ids": ["EV-001"],
+                }
+                return LLMCallResult(
+                    provider_name="gemini",
+                    provider_model="fast-test",
+                    provider_request_id=f"s-{company_name}",
+                    raw_response={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+                )
+            finally:
+                self.in_flight -= 1
+
+    class _ParallelWriter:
+        def __init__(self) -> None:
+            self.tabs_written: list[str] = []
+
+        async def upsert_verdict(self, **kwargs) -> None:
+            raise AssertionError("Should use batch writer")
+
+        async def batch_upsert_verdicts(self, *, spreadsheet_id, worksheet_name, entries) -> int:
+            self.tabs_written.append(worksheet_name)
+            return len(entries)
+
+        async def batch_upsert_source_verdicts(self, *, spreadsheet_id, worksheet_name, entries) -> int:
+            self.tabs_written.append(worksheet_name)
+            return len(entries)
+
+        async def batch_upsert_evidence_rows(self, *, spreadsheet_id, worksheet_name, rows) -> int:
+            self.tabs_written.append(worksheet_name)
+            return len(rows)
+
+        async def batch_append_pipeline_runs(self, *, spreadsheet_id, worksheet_name, rows) -> int:
+            self.tabs_written.append(worksheet_name)
+            return len(rows)
+
+    async def _signals(name: str, url: str) -> dict[str, Any]:
+        return {
+            "http": {
+                "status": "completed",
+                "pages": [
+                    {
+                        "final_url": url,
+                        "canonical_url": url,
+                        "page_title": name,
+                        "text_excerpt": f"{name} builds core artificial intelligence enterprise APIs and research.",
+                        "source_type": "official_website",
+                        "collection_method": "httpx",
+                    }
+                ],
+            },
+            "browser": {
+                "status": "completed",
+                "collection_method": "playwright",
+                "depth": "lightweight",
+                "final_url": url,
+                "title": name,
+                "text_excerpt": f"{name} rendered enterprise AI platform.",
+            },
+            "news": [],
+            "news_meta": {"status": "completed", "error": None},
+        }
+
+    judge = _ConcMissingJudge()
+    writer = _ParallelWriter()
+    outcomes = await IntelligenceWorker(
+        opt_db_factory,
+        worker_id="intel-conc",
+        settings=settings,
+        judge=judge,
+        evidence_fetcher=_signals,
+        sheet_writer=writer,
+    ).run_batch(max_jobs=10)
+
+    assert len(outcomes) == 3
+    assert all(o.status == "completed" and o.sheet_writeback_status == "written" for o in outcomes)
+    assert judge.max_in_flight >= 2  # Missing retries ran concurrently, not sequentially!
+    assert {"Results", "Sheet1", "Evidence", "Pipeline Runs"}.issubset(set(writer.tabs_written))

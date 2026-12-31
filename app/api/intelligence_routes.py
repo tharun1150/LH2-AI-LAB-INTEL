@@ -1147,7 +1147,10 @@ async def get_live_dashboard(
     batches = list(
         (
             await session.execute(
-                select(PipelineBatch).order_by(PipelineBatch.created_at.desc()).limit(5)
+                select(PipelineBatch)
+                .where(or_(PipelineBatch.total_companies > 0, PipelineBatch.status == "running"))
+                .order_by(PipelineBatch.created_at.desc())
+                .limit(5)
             )
         )
         .scalars()

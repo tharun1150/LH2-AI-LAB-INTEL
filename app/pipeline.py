@@ -210,6 +210,15 @@ def has_any_llm_key(settings: Settings) -> bool:
 def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
     """Build RPM/TPM-aware gateway across up to 5 free-tier APIs plus optional local LLM (Ollama)."""
     providers: list[tuple[CompanyJudge, ProviderQuotaState]] = []
+    has_other_providers = any(
+        [
+            bool(settings.groq_api_key and settings.groq_base_url and settings.groq_model),
+            bool(settings.cerebras_api_key and settings.cerebras_base_url and settings.cerebras_model),
+            bool(settings.openrouter_api_key and settings.openrouter_base_url and settings.openrouter_model),
+            bool(settings.fallback_llm_api_key and settings.fallback_llm_base_url and settings.fallback_llm_model),
+            bool(settings.local_llm_enabled and settings.local_llm_base_url and settings.local_llm_model),
+        ]
+    )
 
     if settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here":
         primary = GeminiJudge(
@@ -217,6 +226,8 @@ def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
             model=settings.gemini_model,
             timeout_seconds=settings.gemini_api_timeout_seconds,
             max_evidence_chars=settings.intelligence_max_evidence_chars,
+            # Fail over to healthy fallback providers in 0ms instead of sleeping inline on 429.
+            max_inline_rate_limit_wait_seconds=0 if has_other_providers else 15,
             requirements_path=settings.company_requirements_path,
         )
         providers.append(
@@ -348,7 +359,7 @@ def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
                 ),
             )
         )
-    return QuotaAwareLLMGateway(providers)
+    return QuotaAwareLLMGateway(providers, max_quota_wait_seconds=8.0)
 
 
 class IntelligenceWorker:
@@ -415,18 +426,25 @@ class IntelligenceWorker:
         """Mirror normalized Evidence and Pipeline Runs tabs when supported by the writer."""
         if self._sheet_writer is None:
             return
+        tasks: list[Any] = []
         if evidence_rows and hasattr(self._sheet_writer, "batch_upsert_evidence_rows"):
-            await self._sheet_writer.batch_upsert_evidence_rows(
-                spreadsheet_id=spreadsheet_id,
-                worksheet_name=self._settings.intelligence_evidence_worksheet,
-                rows=evidence_rows,
+            tasks.append(
+                self._sheet_writer.batch_upsert_evidence_rows(
+                    spreadsheet_id=spreadsheet_id,
+                    worksheet_name=self._settings.intelligence_evidence_worksheet,
+                    rows=evidence_rows,
+                )
             )
         if pipeline_run_rows and hasattr(self._sheet_writer, "batch_append_pipeline_runs"):
-            await self._sheet_writer.batch_append_pipeline_runs(
-                spreadsheet_id=spreadsheet_id,
-                worksheet_name=self._settings.intelligence_runs_worksheet,
-                rows=pipeline_run_rows,
+            tasks.append(
+                self._sheet_writer.batch_append_pipeline_runs(
+                    spreadsheet_id=spreadsheet_id,
+                    worksheet_name=self._settings.intelligence_runs_worksheet,
+                    rows=pipeline_run_rows,
+                )
             )
+        if tasks:
+            await asyncio.gather(*tasks)
 
     @staticmethod
     def _build_stage_run(
@@ -1333,14 +1351,16 @@ class IntelligenceWorker:
         for spreadsheet_id, group in pending_by_sheet.items():
             if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
                 try:
-                    await self._sheet_writer.batch_upsert_verdicts(
-                        spreadsheet_id=spreadsheet_id,
-                        worksheet_name=self._settings.intelligence_writeback_worksheet,
-                        entries=[(sid, rvals) for _, sid, _, rvals in group],
-                    )
-                    await self._sync_source_sheet_entries(
-                        spreadsheet_id,
-                        [(sid, src_ws, rvals) for _, sid, src_ws, rvals in group],
+                    await asyncio.gather(
+                        self._sheet_writer.batch_upsert_verdicts(
+                            spreadsheet_id=spreadsheet_id,
+                            worksheet_name=self._settings.intelligence_writeback_worksheet,
+                            entries=[(sid, rvals) for _, sid, _, rvals in group],
+                        ),
+                        self._sync_source_sheet_entries(
+                            spreadsheet_id,
+                            [(sid, src_ws, rvals) for _, sid, src_ws, rvals in group],
+                        ),
                     )
                     async with self._session_factory() as session:
                         async with session.begin():
@@ -1615,9 +1635,13 @@ class IntelligenceWorker:
         trigger_type: str = "on_demand",
     ) -> list[JobExecutionOutcome]:
         """Run safe checkpoint waves sharing a browser pool & cache while recording batches/stage_runs."""
-        await self._seed_gateway_daily_counts()
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         wave_size = max(1, min(self._settings.intelligence_wave_size, max_jobs))
+        first_claimed = await self._claim_batch_jobs(min(max_jobs, wave_size))
+        if not first_claimed:
+            return []
+
+        await self._seed_gateway_daily_counts()
         cache = DomainCache(ttl_seconds=float(self._settings.intelligence_domain_cache_ttl_seconds))
         domain_limiter = PerDomainLimiter(max_per_domain=self._settings.intelligence_per_domain_concurrency)
         adaptive_limiter = AdaptiveConcurrencyController(
@@ -1650,8 +1674,9 @@ class IntelligenceWorker:
 
         async def _execute_waves(browser_pool: Optional[SharedBrowserPool]) -> None:
             nonlocal remaining
+            pending_preclaimed: Optional[list[tuple[uuid.UUID, int]]] = first_claimed
             while remaining > 0:
-                if deadline is not None and time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline and pending_preclaimed is None:
                     break
                 wave_outcomes = await self._run_optimized_wave(
                     min(remaining, wave_size),
@@ -1664,7 +1689,9 @@ class IntelligenceWorker:
                     batch_number=batch_number,
                     trigger_type=trigger_type,
                     primary_sheet_info=primary_sheet_info,
+                    preclaimed=pending_preclaimed,
                 )
+                pending_preclaimed = None
                 if not wave_outcomes:
                     break
                 all_outcomes.extend(wave_outcomes)
@@ -1774,9 +1801,10 @@ class IntelligenceWorker:
         batch_number: Optional[str] = None,
         trigger_type: str = "on_demand",
         primary_sheet_info: Optional[dict[str, str]] = None,
+        preclaimed: Optional[list[tuple[uuid.UUID, int]]] = None,
     ) -> list[JobExecutionOutcome]:
-        """Parallel collection + compact LLM batching + Neon commit + bulk Sheet sync for one wave."""
-        claimed = await self._claim_batch_jobs(max_jobs)
+        """Parallel collection + compact LLM batching + Neon commit + coalesced parallel Sheet sync."""
+        claimed = preclaimed if preclaimed is not None else await self._claim_batch_jobs(max_jobs)
         if not claimed:
             return []
 
@@ -1785,7 +1813,168 @@ class IntelligenceWorker:
         sheet_queue: list[tuple[dict[str, Any], uuid.UUID, str, list[Any]]] = []
         failed_sheet_rows: list[tuple[str, Optional[str], str, list[Any]]] = []
         pipeline_run_sheet_rows: dict[str, list[list[Any]]] = {}
+        sheet_flush_lock = asyncio.Lock()
+        flush_tasks: list[asyncio.Task[None]] = []
         effective_batch_num = batch_number or f"BATCH-{utc_now():%Y%m%d-%H%M%S}"
+
+        async def _flush_pending_sheets() -> None:
+            """Coalesced parallel 4-tab flush so completed chunks appear in Google Sheets right away."""
+            if self._sheet_writer is None:
+                return
+            async with sheet_flush_lock:
+                local_queue = list(sheet_queue)
+                sheet_queue.clear()
+                local_failed = list(failed_sheet_rows)
+                failed_sheet_rows.clear()
+                local_runs = {k: list(v) for k, v in pipeline_run_sheet_rows.items()}
+                pipeline_run_sheet_rows.clear()
+
+                if not local_queue and not local_failed and not any(local_runs.values()):
+                    return
+
+                by_sheet: dict[str, list[tuple[dict[str, Any], uuid.UUID, list[Any]]]] = {}
+                for ctx, vid, sid, rvals in local_queue:
+                    by_sheet.setdefault(sid, []).append((ctx, vid, rvals))
+                failed_by_sheet: dict[str, list[tuple[Optional[str], str, list[Any]]]] = {}
+                for fsid, src_ws, srow_id, rvals in local_failed:
+                    failed_by_sheet.setdefault(fsid, []).append((src_ws, srow_id, rvals))
+
+                all_sheet_ids = list(
+                    dict.fromkeys(
+                        list(by_sheet.keys()) + list(failed_by_sheet.keys()) + list(local_runs.keys())
+                    )
+                )
+                for sid in all_sheet_ids:
+                    group = by_sheet.get(sid, [])
+                    f_group = failed_by_sheet.get(sid, [])
+                    sync_started_dt = utc_now()
+                    sync_t0 = time.monotonic()
+                    sync_status = "synced"
+                    sync_err: Optional[str] = None
+                    attempts = 0
+                    ev_rows_for_sheet: list[list[Any]] = []
+                    for ctx, _, _ in group:
+                        ev_rows_for_sheet.extend(ctx.get("evidence_sheet_rows") or [])
+
+                    run_rows_for_sheet = list(local_runs.get(sid, []))
+                    sync_done_dt = utc_now()
+                    done_ts_str = format_sheet_timestamp(sync_done_dt, self._settings.sheet_timezone)
+                    for ctx, _, _ in group:
+                        run_rows_for_sheet.append(
+                            build_pipeline_run_sheet_row(
+                                batch_number=effective_batch_num,
+                                run_id=str(ctx["research_run_id"])[:8],
+                                source_row_id=ctx["source_row_id"],
+                                trigger_type=trigger_type,
+                                ingestion_status="completed",
+                                http_status=ctx.get("http_stage_status", "completed"),
+                                browser_status=ctx.get("browser_stage_status", "completed"),
+                                evaluation_status=ctx.get("eval_stage_status", "completed"),
+                                sheet_sync_status="completed",
+                                overall_status="completed",
+                                started_at_iso=format_sheet_timestamp(
+                                    ctx["comp_started_dt"], self._settings.sheet_timezone
+                                ),
+                                completed_at_iso=done_ts_str,
+                                duration_seconds=round(max(0.0, time.monotonic() - ctx["comp_t0"]), 3),
+                                last_error="",
+                            )
+                        )
+
+                    for attempt in range(2):
+                        attempts = attempt + 1
+                        try:
+                            tab_tasks: list[Any] = []
+                            if group:
+                                if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
+                                    tab_tasks.append(
+                                        self._sheet_writer.batch_upsert_verdicts(
+                                            spreadsheet_id=sid,
+                                            worksheet_name=self._settings.intelligence_writeback_worksheet,
+                                            entries=[(ctx["source_row_id"], rvals) for ctx, _, rvals in group],
+                                        )
+                                    )
+                                else:
+                                    async def _fallback_upsert() -> None:
+                                        for ctx, _, rvals in group:
+                                            await self._sheet_writer.upsert_verdict(
+                                                spreadsheet_id=sid,
+                                                worksheet_name=self._settings.intelligence_writeback_worksheet,
+                                                source_row_id=ctx["source_row_id"],
+                                                row_values=rvals,
+                                            )
+                                    tab_tasks.append(_fallback_upsert())
+                            source_entries = [
+                                (ctx["source_row_id"], ctx.get("source_worksheet_name"), rvals)
+                                for ctx, _, rvals in group
+                            ] + [(srow_id, src_ws, rvals) for src_ws, srow_id, rvals in f_group]
+                            if source_entries:
+                                tab_tasks.append(self._sync_source_sheet_entries(sid, source_entries))
+                            if ev_rows_for_sheet or run_rows_for_sheet:
+                                tab_tasks.append(
+                                    self._sync_observability_tabs(
+                                        sid,
+                                        evidence_rows=ev_rows_for_sheet,
+                                        pipeline_run_rows=run_rows_for_sheet,
+                                    )
+                                )
+                            if tab_tasks:
+                                await asyncio.gather(*tab_tasks)
+                            sync_status = "synced"
+                            sync_err = None
+                            break
+                        except Exception as exc:
+                            sync_status = "failed"
+                            sync_err = sanitize_pg_text(str(exc))[:4000]
+                            if attempt == 0:
+                                await asyncio.sleep(1.5)
+
+                    sync_completed_dt = utc_now()
+                    sync_dur = round(max(0.0, time.monotonic() - sync_t0), 3)
+                    final_wb_status = "written" if sync_status == "synced" else "failed"
+                    if group:
+                        async with self._session_factory() as session:
+                            async with session.begin():
+                                for ctx, vid, _ in group:
+                                    session.add(
+                                        SheetSyncLog(
+                                            id=uuid.uuid4(),
+                                            verdict_id=vid,
+                                            source_company_record_id=ctx["source_record_id"],
+                                            status=sync_status,
+                                            attempt_count=attempts,
+                                            last_error=sync_err,
+                                            synced_at=sync_completed_dt if sync_status == "synced" else None,
+                                            created_at=sync_completed_dt,
+                                        )
+                                    )
+                                    session.add(
+                                        self._build_stage_run(
+                                            company_job_id=ctx["job_id"],
+                                            batch_id=batch_id,
+                                            stage_name="sheet_sync",
+                                            status="completed" if sync_status == "synced" else "failed",
+                                            started_at=sync_started_dt,
+                                            completed_at=sync_completed_dt,
+                                            duration_seconds=sync_dur,
+                                            attempt_number=attempts,
+                                            error_message=sync_err,
+                                        )
+                                    )
+                                    await session.execute(
+                                        update(IntelligenceJob)
+                                        .where(IntelligenceJob.id == ctx["job_id"])
+                                        .values(
+                                            sheet_writeback_status=final_wb_status,
+                                            sheet_written_at=sync_completed_dt if sync_status == "synced" else None,
+                                        )
+                                    )
+                    synced_job_ids = {ctx["job_id"] for ctx, _, _ in group}
+                    for idx, existing in enumerate(outcomes):
+                        if existing.job_id in synced_job_ids:
+                            updated = replace(existing, sheet_writeback_status=final_wb_status)
+                            outcomes[idx] = updated
+                            outcome_by_job_id[existing.job_id] = updated
 
         use_default_fetcher = self._evidence_fetcher is default_signal_collector
 
@@ -2329,8 +2518,8 @@ class IntelligenceWorker:
                 else:
                     missing_ctxs = list(budget_ok_chunk)
 
-                # Retry ONLY missing/invalid companies individually.
-                for c in missing_ctxs:
+                # Retry ONLY missing/invalid companies concurrently across available providers.
+                async def _eval_single_missing(c: dict[str, Any]) -> None:
                     if rate_limited_event.is_set():
                         await self._requeue_job(
                             c["job_id"],
@@ -2340,7 +2529,7 @@ class IntelligenceWorker:
                             research_run_id=c["research_run_id"],
                             has_evidence=True,
                         )
-                        continue
+                        return
                     try:
                         res = await self._judge.evaluate(
                             company_name=c["company_name"],
@@ -2463,6 +2652,9 @@ class IntelligenceWorker:
                         outcomes.append(out)
                         outcome_by_job_id[out.job_id] = out
 
+                if missing_ctxs:
+                    await asyncio.gather(*(_eval_single_missing(c) for c in missing_ctxs))
+
                 eval_completed_dt = utc_now()
                 eval_dur = round(max(0.0, time.monotonic() - eval_t0), 3)
                 for c in budget_ok_chunk:
@@ -2549,6 +2741,9 @@ class IntelligenceWorker:
                         outcomes.append(out)
                         outcome_by_job_id[out.job_id] = out
 
+                if (sheet_queue or failed_sheet_rows) and self._sheet_writer is not None:
+                    flush_tasks.append(asyncio.create_task(_flush_pending_sheets()))
+
         # Overlap scraping and LLM evaluation: dispatch each batch of 5 immediately as companies finish scraping.
         prepare_tasks = [
             asyncio.create_task(
@@ -2621,139 +2816,15 @@ class IntelligenceWorker:
         if ready_buffer:
             llm_tasks.append(asyncio.create_task(_process_chunk(ready_buffer)))
 
+        if (sheet_queue or failed_sheet_rows) and self._sheet_writer is not None:
+            flush_tasks.append(asyncio.create_task(_flush_pending_sheets()))
+
         if llm_tasks:
             await asyncio.gather(*llm_tasks)
 
-        # Bulk Google Sheets Results + Sheet1 + Evidence + Pipeline Runs write-back (with 1 inline retry).
-        if (sheet_queue or failed_sheet_rows) and self._sheet_writer is not None:
-            by_sheet: dict[str, list[tuple[dict[str, Any], uuid.UUID, list[Any]]]] = {}
-            for ctx, vid, sid, rvals in sheet_queue:
-                by_sheet.setdefault(sid, []).append((ctx, vid, rvals))
-            failed_by_sheet: dict[str, list[tuple[Optional[str], str, list[Any]]]] = {}
-            for fsid, src_ws, srow_id, rvals in failed_sheet_rows:
-                failed_by_sheet.setdefault(fsid, []).append((src_ws, srow_id, rvals))
-
-            all_sheet_ids = list(dict.fromkeys(list(by_sheet.keys()) + list(failed_by_sheet.keys())))
-            for sid in all_sheet_ids:
-                group = by_sheet.get(sid, [])
-                f_group = failed_by_sheet.get(sid, [])
-                sync_started_dt = utc_now()
-                sync_t0 = time.monotonic()
-                sync_status = "synced"
-                sync_err: Optional[str] = None
-                attempts = 0
-                ev_rows_for_sheet: list[list[Any]] = []
-                for ctx, _, _ in group:
-                    ev_rows_for_sheet.extend(ctx.get("evidence_sheet_rows") or [])
-
-                run_rows_for_sheet = list(pipeline_run_sheet_rows.get(sid, []))
-                sync_done_dt = utc_now()
-                done_ts_str = format_sheet_timestamp(sync_done_dt, self._settings.sheet_timezone)
-                for ctx, _, _ in group:
-                    run_rows_for_sheet.append(
-                        build_pipeline_run_sheet_row(
-                            batch_number=effective_batch_num,
-                            run_id=str(ctx["research_run_id"])[:8],
-                            source_row_id=ctx["source_row_id"],
-                            trigger_type=trigger_type,
-                            ingestion_status="completed",
-                            http_status=ctx.get("http_stage_status", "completed"),
-                            browser_status=ctx.get("browser_stage_status", "completed"),
-                            evaluation_status=ctx.get("eval_stage_status", "completed"),
-                            sheet_sync_status="completed",
-                            overall_status="completed",
-                            started_at_iso=format_sheet_timestamp(
-                                ctx["comp_started_dt"], self._settings.sheet_timezone
-                            ),
-                            completed_at_iso=done_ts_str,
-                            duration_seconds=round(max(0.0, time.monotonic() - ctx["comp_t0"]), 3),
-                            last_error="",
-                        )
-                    )
-
-                for attempt in range(2):
-                    attempts = attempt + 1
-                    try:
-                        if group:
-                            if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
-                                await self._sheet_writer.batch_upsert_verdicts(
-                                    spreadsheet_id=sid,
-                                    worksheet_name=self._settings.intelligence_writeback_worksheet,
-                                    entries=[(ctx["source_row_id"], rvals) for ctx, _, rvals in group],
-                                )
-                            else:
-                                for ctx, _, rvals in group:
-                                    await self._sheet_writer.upsert_verdict(
-                                        spreadsheet_id=sid,
-                                        worksheet_name=self._settings.intelligence_writeback_worksheet,
-                                        source_row_id=ctx["source_row_id"],
-                                        row_values=rvals,
-                                    )
-                        source_entries = [
-                            (ctx["source_row_id"], ctx.get("source_worksheet_name"), rvals)
-                            for ctx, _, rvals in group
-                        ] + [(srow_id, src_ws, rvals) for src_ws, srow_id, rvals in f_group]
-                        await self._sync_source_sheet_entries(sid, source_entries)
-                        await self._sync_observability_tabs(
-                            sid,
-                            evidence_rows=ev_rows_for_sheet,
-                            pipeline_run_rows=run_rows_for_sheet,
-                        )
-                        sync_status = "synced"
-                        sync_err = None
-                        break
-                    except Exception as exc:
-                        sync_status = "failed"
-                        sync_err = sanitize_pg_text(str(exc))[:4000]
-                        if attempt == 0:
-                            await asyncio.sleep(1.5)
-
-                sync_completed_dt = utc_now()
-                sync_dur = round(max(0.0, time.monotonic() - sync_t0), 3)
-                final_wb_status = "written" if sync_status == "synced" else "failed"
-                if group:
-                    async with self._session_factory() as session:
-                        async with session.begin():
-                            for ctx, vid, _ in group:
-                                session.add(
-                                    SheetSyncLog(
-                                        id=uuid.uuid4(),
-                                        verdict_id=vid,
-                                        source_company_record_id=ctx["source_record_id"],
-                                        status=sync_status,
-                                        attempt_count=attempts,
-                                        last_error=sync_err,
-                                        synced_at=sync_completed_dt if sync_status == "synced" else None,
-                                        created_at=sync_completed_dt,
-                                    )
-                                )
-                                session.add(
-                                    self._build_stage_run(
-                                        company_job_id=ctx["job_id"],
-                                        batch_id=batch_id,
-                                        stage_name="sheet_sync",
-                                        status="completed" if sync_status == "synced" else "failed",
-                                        started_at=sync_started_dt,
-                                        completed_at=sync_completed_dt,
-                                        duration_seconds=sync_dur,
-                                        attempt_number=attempts,
-                                        error_message=sync_err,
-                                    )
-                                )
-                                await session.execute(
-                                    update(IntelligenceJob)
-                                    .where(IntelligenceJob.id == ctx["job_id"])
-                                    .values(
-                                        sheet_writeback_status=final_wb_status,
-                                        sheet_written_at=sync_completed_dt if sync_status == "synced" else None,
-                                    )
-                                )
-                synced_job_ids = {ctx["job_id"] for ctx, _, _ in group}
-                for idx, existing in enumerate(outcomes):
-                    if existing.job_id in synced_job_ids:
-                        updated = replace(existing, sheet_writeback_status=final_wb_status)
-                        outcomes[idx] = updated
-                        outcome_by_job_id[existing.job_id] = updated
+        if flush_tasks:
+            await asyncio.gather(*flush_tasks)
+        await _flush_pending_sheets()
 
         gateway_snapshot = (
             self._judge.snapshot() if hasattr(self._judge, "snapshot") else {}

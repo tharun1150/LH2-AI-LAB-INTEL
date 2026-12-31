@@ -1,5 +1,6 @@
 import asyncio
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 from zoneinfo import ZoneInfo
@@ -222,6 +223,8 @@ class GoogleSheetsVerdictWriter:
     ) -> None:
         self._client_factory = client_factory or GoogleClientFactory()
         self._max_retries = max_retries
+        self._ensured_tabs: set[tuple[str, str, tuple[str, ...]]] = set()
+        self._ensured_lock = threading.Lock()
 
     def _ensure_tab_and_headers(
         self,
@@ -232,6 +235,10 @@ class GoogleSheetsVerdictWriter:
         headers: Optional[list[str]] = None,
     ) -> None:
         target_headers = headers or RESULTS_HEADERS
+        cache_key = (spreadsheet_id, worksheet_name, tuple(target_headers))
+        with self._ensured_lock:
+            if cache_key in self._ensured_tabs:
+                return
         meta = call_with_retry(
             lambda: sheets_service.spreadsheets()
             .get(spreadsheetId=spreadsheet_id, fields="sheets.properties.title")
@@ -272,6 +279,8 @@ class GoogleSheetsVerdictWriter:
                 .execute(),
                 max_retries=self._max_retries,
             )
+        with self._ensured_lock:
+            self._ensured_tabs.add(cache_key)
 
     def _upsert_sync(
         self,

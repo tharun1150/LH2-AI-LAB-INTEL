@@ -447,7 +447,9 @@ class GeminiJudge:
         except ValueError:
             return default
 
-    async def _send_prompt(self, prompt: str) -> LLMCallResult:
+    async def _send_prompt(
+        self, prompt: str, *, read_timeout_seconds: Optional[float] = None
+    ) -> LLMCallResult:
         if not self._api_key:
             raise PermanentLLMError("GEMINI_API_KEY is not configured")
 
@@ -462,10 +464,16 @@ class GeminiJudge:
                 "responseMimeType": "application/json",
             },
         }
+        effective_timeout = httpx.Timeout(
+            float(read_timeout_seconds or self._timeout_seconds),
+            connect=5.0,
+            write=10.0,
+            pool=5.0,
+        )
         resp: Optional[httpx.Response] = None
         for attempt in range(2):
             try:
-                async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+                async with httpx.AsyncClient(timeout=effective_timeout) as client:
                     resp = await client.post(
                         url,
                         params={"key": self._api_key},
@@ -534,7 +542,10 @@ class GeminiJudge:
             max_chars_per_company=max(2000, self._max_evidence_chars // max(1, len(batch_items))),
             requirements_path=self._requirements_path,
         )
-        return await self._send_prompt(prompt)
+        return await self._send_prompt(
+            prompt,
+            read_timeout_seconds=min(float(self._timeout_seconds), 35.0),
+        )
 
 
 def build_batch_judge_prompt(
@@ -639,7 +650,9 @@ class OpenAICompatibleJudge:
         self._max_evidence_chars = max_evidence_chars
         self._requirements_path = requirements_path
 
-    async def _send_prompt(self, prompt: str) -> LLMCallResult:
+    async def _send_prompt(
+        self, prompt: str, *, read_timeout_seconds: Optional[float] = None
+    ) -> LLMCallResult:
         body = {
             "model": self.provider_model,
             "temperature": 0.1,
@@ -647,8 +660,15 @@ class OpenAICompatibleJudge:
             "messages": [{"role": "user", "content": prompt}],
         }
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        is_local = "localhost" in self._base_url or "127.0.0.1" in self._base_url
+        effective_timeout = httpx.Timeout(
+            float(read_timeout_seconds or self._timeout_seconds),
+            connect=2.0 if is_local else 5.0,
+            write=10.0,
+            pool=5.0,
+        )
         try:
-            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=effective_timeout) as client:
                 resp = await client.post(
                     f"{self._base_url}/chat/completions",
                     headers=headers,
@@ -716,4 +736,7 @@ class OpenAICompatibleJudge:
             max_chars_per_company=max(2000, self._max_evidence_chars // max(1, len(batch_items))),
             requirements_path=self._requirements_path,
         )
-        return await self._send_prompt(prompt)
+        return await self._send_prompt(
+            prompt,
+            read_timeout_seconds=min(float(self._timeout_seconds), 35.0),
+        )

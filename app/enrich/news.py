@@ -98,9 +98,10 @@ async def fetch_company_news(
 ) -> list[NewsItem]:
     """Signal S2: Discover public news via RSS using requirements keywords + parallel article fetches."""
     try:
+        timeout_cfg = httpx.Timeout(timeout_seconds, connect=3.5, write=5.0, pool=5.0)
         async with httpx.AsyncClient(
             follow_redirects=False,
-            timeout=timeout_seconds,
+            timeout=timeout_cfg,
             headers={"User-Agent": "LH2-AI-Lab-Intel/1.0"},
         ) as client:
             raw_elems: list[ET.Element] = []
@@ -125,10 +126,17 @@ async def fetch_company_news(
                     parsed_entries.append((title, link, pub_date, source))
 
             if fetch_articles and parsed_entries:
-                article_results = await asyncio.gather(
-                    *(_fetch_article_excerpt(client, link) for _, link, _, _ in parsed_entries),
+                fetch_count = min(3, len(parsed_entries))
+                fetched = await asyncio.gather(
+                    *(
+                        _fetch_article_excerpt(client, link)
+                        for _, link, _, _ in parsed_entries[:fetch_count]
+                    ),
                     return_exceptions=True,
                 )
+                article_results = list(fetched) + [
+                    (link, "") for _, link, _, _ in parsed_entries[fetch_count:]
+                ]
             else:
                 article_results = [(link, "") for _, link, _, _ in parsed_entries]
 

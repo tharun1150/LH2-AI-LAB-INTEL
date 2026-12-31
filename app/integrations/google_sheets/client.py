@@ -106,10 +106,13 @@ class GoogleClientFactory:
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings or get_settings()
         self._credentials: Optional[service_account.Credentials] = None
+        self._write_credentials: Optional[service_account.Credentials] = None
 
     def _get_credentials(self, *, write: bool = False) -> service_account.Credentials:
         if not write and self._credentials is not None:
             return self._credentials
+        if write and self._write_credentials is not None:
+            return self._write_credentials
         raw_json = self._settings.google_service_account_json
         if not raw_json:
             raise PermanentGoogleAPIError("GOOGLE_SERVICE_ACCOUNT_JSON is not configured")
@@ -121,7 +124,9 @@ class GoogleClientFactory:
             ) from exc
         scopes = GOOGLE_WRITE_SCOPES if write else GOOGLE_SCOPES
         creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
-        if not write:
+        if write:
+            self._write_credentials = creds
+        else:
             self._credentials = creds
         return creds
 
