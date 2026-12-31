@@ -3,6 +3,7 @@ import asyncio
 import os
 import signal
 import socket
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,11 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
-from app.core.target_profile import get_target_profile
+from app.core.target_profile import ensure_target_profile_persisted, get_target_profile
 from app.database.base import utc_now
 from app.database.session import dispose_engine, get_session_factory
-from app.enrich.browser import WebsiteEvidence, fetch_website_evidence
+from app.enrich.browser import BrowserVerificationResult, run_browser_verification
 from app.enrich.evidence import normalize_and_validate_evidence
+from app.enrich.http_collector import HttpCollectionResult, collect_official_website_http
 from app.enrich.news import NewsItem, fetch_company_news
 from app.integrations.google_sheets.client import GoogleClientFactory
 from app.integrations.google_sheets.writer import GoogleSheetsVerdictWriter, SheetVerdictWriter
@@ -27,14 +29,17 @@ from app.judge import (
     AmbiguousLLMTimeoutError,
     CompanyJudge,
     CompanyVerdict,
+    FinalVerdictDecision,
     GeminiJudge,
     PermanentLLMError,
+    compute_backend_verdict,
     parse_verdict_from_raw,
 )
 from app.models.company_intelligence import (
     EvidenceRecord,
     ResearchRun,
     SheetSyncLog,
+    SignalTask,
     Verdict,
     VerdictEvidence,
 )
@@ -47,19 +52,75 @@ logger = get_logger(__name__)
 EvidenceFetcher = Callable[[str, str], Awaitable[dict[str, Any]]]
 
 
-async def default_evidence_fetcher(company_name: str, website: str) -> dict[str, Any]:
-    site: WebsiteEvidence = await fetch_website_evidence(website)
-    news: list[NewsItem] = await fetch_company_news(company_name)
+async def default_signal_collector(company_name: str, website: str) -> dict[str, Any]:
+    """Run S1 (HTTPX+BS4), S2 (External RSS+articles), and S3 (Playwright) independently."""
+    http_task = collect_official_website_http(website)
+    news_task = fetch_company_news(company_name)
+    browser_task = run_browser_verification(website)
+
+    http_res, news_items, browser_res = await asyncio.gather(
+        http_task, news_task, browser_task, return_exceptions=True
+    )
+
+    if isinstance(http_res, Exception):
+        http_payload: dict[str, Any] = {
+            "status": "failed",
+            "collection_method": "httpx",
+            "error": str(http_res),
+            "pages": [],
+        }
+    else:
+        assert isinstance(http_res, HttpCollectionResult)
+        http_payload = {
+            "status": http_res.status,
+            "collection_method": "httpx",
+            "error": http_res.error,
+            "pages": [
+                {
+                    "requested_url": p.requested_url,
+                    "final_url": p.final_url,
+                    "canonical_url": p.canonical_url,
+                    "page_title": p.page_title,
+                    "text_excerpt": p.text_excerpt,
+                    "source_type": p.source_type,
+                    "collection_method": p.collection_method,
+                }
+                for p in http_res.pages
+            ],
+        }
+
+    if isinstance(news_items, Exception):
+        news_payload: list[dict[str, str]] = []
+        news_status = "failed"
+        news_error: Optional[str] = str(news_items)
+    else:
+        news_payload = [item.to_dict() for item in news_items]
+        news_status = "completed"
+        news_error = None
+
+    if isinstance(browser_res, Exception):
+        browser_payload: dict[str, Any] = {
+            "status": "failed",
+            "collection_method": "playwright",
+            "error": str(browser_res),
+        }
+    else:
+        assert isinstance(browser_res, BrowserVerificationResult)
+        browser_payload = {
+            "status": browser_res.status,
+            "collection_method": "playwright",
+            "requested_url": browser_res.requested_url,
+            "final_url": browser_res.final_url,
+            "title": browser_res.title,
+            "text_excerpt": browser_res.text_excerpt,
+            "error": browser_res.error,
+        }
+
     return {
-        "website": {
-            "requested_url": site.requested_url,
-            "final_url": site.final_url,
-            "title": site.title,
-            "text_excerpt": site.text_excerpt,
-            "fetcher": site.fetcher,
-            "error": site.error,
-        },
-        "news": [item.to_dict() for item in news],
+        "http": http_payload,
+        "news": news_payload,
+        "news_meta": {"status": news_status, "error": news_error},
+        "browser": browser_payload,
     }
 
 
@@ -75,7 +136,7 @@ class JobExecutionOutcome:
 
 
 class IntelligenceWorker:
-    """Executes Domain 7 research -> evidence -> verdict -> Sheet sync with full persistence."""
+    """Executes Domain 7 research -> evidence -> verified package -> Gemini -> backend score -> Sheet sync."""
 
     def __init__(
         self,
@@ -96,7 +157,7 @@ class IntelligenceWorker:
             timeout_seconds=self._settings.gemini_api_timeout_seconds,
             max_evidence_chars=self._settings.intelligence_max_evidence_chars,
         )
-        self._evidence_fetcher = evidence_fetcher or default_evidence_fetcher
+        self._evidence_fetcher = evidence_fetcher or default_signal_collector
         if sheet_writer is not None:
             self._sheet_writer: Optional[SheetVerdictWriter] = sheet_writer
         elif (
@@ -194,7 +255,7 @@ class IntelligenceWorker:
             return None
         job_id, claim_generation = claimed
 
-        # Load job context & create research_run row.
+        # Load job context, ensure target profile persisted, and create research_run.
         async with self._session_factory() as session:
             async with session.begin():
                 job = await self._owns_job(session, job_id, claim_generation)
@@ -222,6 +283,9 @@ class IntelligenceWorker:
                 raw_response = job.llm_raw_response
                 execution_stage = job.execution_stage
 
+                profile = get_target_profile(profile_version)
+                await ensure_target_profile_persisted(session, profile)
+
                 research_run = ResearchRun(
                     id=uuid.uuid4(),
                     company_id=company_id,
@@ -236,7 +300,7 @@ class IntelligenceWorker:
                 await session.flush()
                 research_run_id = research_run.id
 
-        # If a previous attempt crashed after request_started with no response, do NOT blindly re-call LLM.
+        # If a prior worker crashed after request_started with no response, stop to prevent double billing.
         if execution_stage == "request_started" and raw_response is None:
             async with self._session_factory() as session:
                 async with session.begin():
@@ -263,7 +327,7 @@ class IntelligenceWorker:
                 research_run_id=research_run_id,
             )
 
-        # Stage 1: Independent signal collection + normalization + quality validation + persist evidence_records.
+        # Stage 1: Collect 3 independent signals, record signal_tasks, normalize, validate quality.
         if evidence_snapshot is None:
             evidence_snapshot = await self._evidence_fetcher(company_name, website)
             async with self._session_factory() as session:
@@ -281,14 +345,71 @@ class IntelligenceWorker:
             company_name=company_name,
             website=website,
             evidence_snapshot=evidence_snapshot,
-            min_evidence_items=profile.decision_rules.min_evidence_items,
+            profile=profile,
         )
 
-        evidence_url_to_id: dict[str, uuid.UUID] = {}
-        all_evidence_ids: list[tuple[uuid.UUID, str]] = []
+        # Persist signal_tasks + evidence_records with deterministic EV-001..EV-N references.
+        http_block = evidence_snapshot.get("http") or {}
+        news_list = evidence_snapshot.get("news") or []
+        news_meta = evidence_snapshot.get("news_meta") or {}
+        browser_block = evidence_snapshot.get("browser") or {}
+        now = utc_now()
+
+        ev_ref_to_db: dict[str, tuple[uuid.UUID, str, str]] = {}  # EV-001 -> (uuid, url, claim)
+        ordered_package_items: list[dict[str, Any]] = []
+
         async with self._session_factory() as session:
             async with session.begin():
-                for rec in quality_report.records:
+                rr = await session.get(ResearchRun, research_run_id)
+                if rr is not None:
+                    rr.browser_verified = quality_report.browser_verified
+
+                http_status = str(http_block.get("status") or ("completed" if http_block.get("pages") or (evidence_snapshot.get("website") or {}).get("text_excerpt") else "failed"))
+                browser_status = str(browser_block.get("status") or ("completed" if quality_report.browser_verified else "failed"))
+                news_status = str(news_meta.get("status") or "completed")
+
+                session.add_all(
+                    [
+                        SignalTask(
+                            id=uuid.uuid4(),
+                            research_run_id=research_run_id,
+                            signal_key="official_website",
+                            collection_method="httpx",
+                            status=http_status if http_status in {"completed", "failed"} else "completed",
+                            attempt_count=1,
+                            items_collected=len(http_block.get("pages") or []),
+                            error_message=http_block.get("error"),
+                            started_at=now,
+                            completed_at=now,
+                        ),
+                        SignalTask(
+                            id=uuid.uuid4(),
+                            research_run_id=research_run_id,
+                            signal_key="external_market",
+                            collection_method="rss",
+                            status=news_status if news_status in {"completed", "failed"} else "completed",
+                            attempt_count=1,
+                            items_collected=len(news_list),
+                            error_message=news_meta.get("error"),
+                            started_at=now,
+                            completed_at=now,
+                        ),
+                        SignalTask(
+                            id=uuid.uuid4(),
+                            research_run_id=research_run_id,
+                            signal_key="browser_verification",
+                            collection_method="playwright",
+                            status="completed" if quality_report.browser_verified else ("failed" if browser_status == "failed" else "completed"),
+                            attempt_count=1,
+                            items_collected=1 if quality_report.browser_verified else 0,
+                            error_message=browser_block.get("error"),
+                            started_at=now,
+                            completed_at=now,
+                        ),
+                    ]
+                )
+
+                for idx, rec in enumerate(quality_report.records, start=1):
                     ev_id = uuid.uuid4()
                     stmt = (
                         pg_insert(EvidenceRecord)
@@ -296,18 +417,25 @@ class IntelligenceWorker:
                             id=ev_id,
                             research_run_id=research_run_id,
                             source_url=rec.source_url,
+                            canonical_url=rec.canonical_url,
                             source_domain=rec.source_domain,
+                            publisher_name=rec.publisher_name,
+                            origin_group=rec.origin_group,
+                            page_title=rec.page_title,
                             source_type=rec.source_type,
                             collection_method=rec.collection_method,
                             signal_type=rec.signal_type,
                             normalized_claim=rec.normalized_claim,
+                            source_excerpt=rec.source_excerpt,
                             raw_content_reference=rec.raw_content_reference,
                             content_hash=rec.content_hash,
                             is_independent=rec.is_independent,
                             relevance_score=rec.relevance_score,
+                            verification_status=rec.verification_status,
+                            criterion_tags=rec.criterion_tags,
                             quality_flags=rec.quality_flags,
                             published_at=rec.published_at,
-                            collected_at=utc_now(),
+                            collected_at=now,
                         )
                         .on_conflict_do_nothing(
                             index_elements=[
@@ -319,31 +447,67 @@ class IntelligenceWorker:
                     )
                     inserted_id = (await session.execute(stmt)).scalar_one_or_none()
                     if inserted_id is not None:
-                        evidence_url_to_id[rec.source_url] = inserted_id
-                        all_evidence_ids.append((inserted_id, rec.normalized_claim))
+                        ev_ref = f"EV-{idx:03d}"
+                        ev_ref_to_db[ev_ref] = (inserted_id, rec.source_url, rec.normalized_claim)
+                        ordered_package_items.append(
+                            {
+                                "evidence_id": ev_ref,
+                                "source_url": rec.source_url,
+                                "source_type": rec.source_type,
+                                "publisher_name": rec.publisher_name,
+                                "origin_group": rec.origin_group,
+                                "collection_method": rec.collection_method,
+                                "verification_status": rec.verification_status,
+                                "is_independent": rec.is_independent,
+                                "criterion_tags": rec.criterion_tags,
+                                "quality_flags": rec.quality_flags,
+                                "published_at": rec.published_at.isoformat() if rec.published_at else None,
+                                "excerpt": rec.source_excerpt,
+                            }
+                        )
 
-        # Stage 2: Insufficient evidence -> deterministic verdict without spending an LLM call.
+        evidence_package = {
+            "evidence_items": ordered_package_items,
+            "quality_summary": {
+                "independent_origin_count": quality_report.independent_origin_count,
+                "criteria_covered": list(quality_report.criteria_covered),
+                "browser_verified": quality_report.browser_verified,
+                "has_conflicts": quality_report.has_conflicts,
+                "quality_flags": list(quality_report.quality_flags),
+            },
+        }
+
+        # Stage 2: Evidence sufficiency gate (never waste LLM calls on empty evidence).
         verdict: Optional[CompanyVerdict] = None
+        decision: Optional[FinalVerdictDecision] = None
         llm_provider = "system"
         llm_model = "insufficient_evidence_rule"
+
         if raw_response is None and not quality_report.sufficient_evidence:
             verdict = CompanyVerdict(
                 is_ai_lab=False,
                 fit="insufficient_data",
                 fit_score=0,
                 category="adjacent",
-                confidence="low",
-                summary="Insufficient public evidence collected to evaluate company fit.",
+                confidence=0.1,
+                summary="Insufficient verified evidence to evaluate company against target profile.",
                 reasoning=(
-                    "No usable evidence records passed quality validation. "
+                    "No usable evidence passed quality checks. "
                     f"Quality flags: {list(quality_report.quality_flags)}."
                 ),
-                missing_information=["Official website content", "Independent news signals"],
+                missing_information=["Accessible official website content", "Independent external signals"],
                 follow_up_question=f"Can you confirm the active public website for {company_name}?",
-                evidence_urls=[],
+                evidence_ids=[],
+            )
+            decision = FinalVerdictDecision(
+                fit="insufficient_data",
+                fit_score=0,
+                backend_score=0.0,
+                confidence_label="low",
+                confidence_score=0.1,
+                cited_evidence_ids=(),
             )
         elif raw_response is None:
-            # Stage 2b: Check cost guardrails, persist request_started, then invoke LLM.
             async with self._session_factory() as session:
                 async with session.begin():
                     job = await self._owns_job(session, job_id, claim_generation)
@@ -382,7 +546,7 @@ class IntelligenceWorker:
                 llm_result = await self._judge.evaluate(
                     company_name=company_name,
                     website=website,
-                    evidence_snapshot=evidence_snapshot,
+                    evidence_package=evidence_package,
                     profile_version=profile_version,
                 )
             except AmbiguousLLMTimeoutError as exc:
@@ -449,38 +613,52 @@ class IntelligenceWorker:
             llm_provider = self._judge.provider_name
             llm_model = self._judge.provider_model
 
-        # Stage 3: Validate & persist structured verdict + verdict_evidence links.
-        if verdict is None:
+        # Stage 3: Strict Pydantic validation + evidence ID ownership check + backend scoring.
+        if verdict is None or decision is None:
             try:
                 assert raw_response is not None
                 verdict = parse_verdict_from_raw(raw_response)
+                decision = compute_backend_verdict(
+                    verdict=verdict,
+                    profile=profile,
+                    valid_evidence_ids=set(ev_ref_to_db.keys()),
+                    browser_verified=quality_report.browser_verified,
+                    has_conflicts=quality_report.has_conflicts,
+                )
             except Exception as exc:
                 async with self._session_factory() as session:
                     async with session.begin():
                         job = await self._owns_job(session, job_id, claim_generation)
                         if job is not None:
                             job.status = "failed"
-                            job.last_error = f"Invalid verdict JSON: {exc}"[:4000]
+                            job.last_error = f"Verdict validation failed: {exc}"[:4000]
                             job.locked_by = None
                             job.lease_expires_at = None
                         rr = await session.get(ResearchRun, research_run_id)
                         if rr is not None:
                             rr.status = "failed"
                             rr.completed_at = utc_now()
-                            rr.failure_reason = f"Invalid verdict JSON: {exc}"[:4000]
+                            rr.failure_reason = f"Verdict validation failed: {exc}"[:4000]
                 return JobExecutionOutcome(
                     job_id=job_id,
                     source_row_id=source_row_id,
                     status="failed",
-                    error=f"Invalid verdict JSON: {exc}",
+                    error=f"Verdict validation failed: {exc}",
                     research_run_id=research_run_id,
                 )
 
         evaluated_at = utc_now()
-        resolved_fit = verdict.resolved_fit()
+        resolved_urls = [
+            ev_ref_to_db[eid][1] for eid in decision.cited_evidence_ids if eid in ev_ref_to_db
+        ] or [url for _, url, _ in ev_ref_to_db.values()]
         verdict_dict = {
             **verdict.model_dump(),
-            "fit": resolved_fit,
+            "fit": decision.fit,
+            "fit_score": decision.fit_score,
+            "backend_score": decision.backend_score,
+            "confidence": decision.confidence_label,
+            "confidence_score": decision.confidence_score,
+            "evidence_urls": resolved_urls,
             "profile_version": profile_version,
             "prompt_version": PROMPT_VERSION,
             "model": llm_model,
@@ -499,11 +677,13 @@ class IntelligenceWorker:
                     Verdict(
                         id=verdict_id,
                         research_run_id=research_run_id,
-                        fit=resolved_fit,
-                        confidence=verdict.confidence,
-                        fit_score=verdict.fit_score,
+                        fit=decision.fit,
+                        confidence=decision.confidence_label,
+                        confidence_score=decision.confidence_score,
+                        fit_score=decision.fit_score,
+                        backend_score=decision.backend_score,
                         reasoning=verdict.resolved_reasoning(),
-                        criterion_assessments=verdict.criterion_assessments,
+                        criterion_assessments=[ca.model_dump() for ca in verdict.criterion_assessments],
                         missing_information=verdict.missing_information,
                         follow_up_question=verdict.follow_up_question,
                         llm_provider=llm_provider,
@@ -515,24 +695,19 @@ class IntelligenceWorker:
                 )
                 await session.flush()
 
-                # Link verdict_evidence rows (matching cited URLs first, else all collected evidence).
-                linked_ids: list[tuple[uuid.UUID, str]] = []
-                for url in verdict.evidence_urls:
-                    ev_id = evidence_url_to_id.get(url)
-                    if ev_id is not None:
-                        linked_ids.append((ev_id, f"Cited URL supporting verdict: {url}"))
-                if not linked_ids:
-                    linked_ids = [
-                        (ev_id, claim[:300]) for ev_id, claim in all_evidence_ids
-                    ]
-                for ev_id, supported in linked_ids:
+                # Link strictly validated evidence_ids (or all collected evidence if uncited).
+                link_refs = list(decision.cited_evidence_ids) or list(ev_ref_to_db.keys())
+                for ref in link_refs:
+                    if ref not in ev_ref_to_db:
+                        continue
+                    ev_uuid, _, claim_txt = ev_ref_to_db[ref]
                     await session.execute(
                         pg_insert(VerdictEvidence)
                         .values(
                             id=uuid.uuid4(),
                             verdict_id=verdict_id,
-                            evidence_id=ev_id,
-                            claim_supported=supported,
+                            evidence_id=ev_uuid,
+                            claim_supported=f"[{ref}] {claim_txt[:280]}",
                         )
                         .on_conflict_do_nothing(
                             index_elements=[
@@ -545,7 +720,7 @@ class IntelligenceWorker:
                 rr = await session.get(ResearchRun, research_run_id)
                 if rr is not None:
                     rr.status = (
-                        "insufficient_data" if resolved_fit == "insufficient_data" else "completed"
+                        "insufficient_data" if decision.fit == "insufficient_data" else "completed"
                     )
                     rr.completed_at = evaluated_at
 
@@ -567,9 +742,9 @@ class IntelligenceWorker:
             current_src = await session.get(SourceCompanyRecord, source_record_id)
             input_changed = (
                 current_src is not None
-                and bool(job_input_hash := expected_input_hash)
-                and len(job_input_hash) == 64
-                and current_src.company_data_hash != job_input_hash
+                and bool(expected_input_hash)
+                and len(expected_input_hash) == 64
+                and current_src.company_data_hash != expected_input_hash
             )
 
         if input_changed:
@@ -582,13 +757,13 @@ class IntelligenceWorker:
                 company_name,
                 website,
                 verdict.is_ai_lab,
-                verdict.fit_score,
+                decision.fit_score,
                 verdict.category,
-                verdict.confidence,
+                decision.confidence_score,
                 verdict.summary,
                 "; ".join(verdict.key_signals),
                 "; ".join(verdict.risks),
-                "; ".join(verdict.evidence_urls),
+                "; ".join(resolved_urls),
                 profile_version,
                 llm_model,
                 evaluated_at.isoformat(),
@@ -643,8 +818,8 @@ class IntelligenceWorker:
                 "research_run_id": str(research_run_id),
                 "verdict_id": str(verdict_id),
                 "source_row_id": source_row_id,
-                "fit": resolved_fit,
-                "fit_score": verdict.fit_score,
+                "fit": decision.fit,
+                "backend_score": decision.backend_score,
                 "sheet_sync_status": sync_log_status,
             },
         )
@@ -657,10 +832,97 @@ class IntelligenceWorker:
             verdict_id=verdict_id,
         )
 
-    async def run_batch(self, max_jobs: Optional[int] = None) -> list[JobExecutionOutcome]:
+    async def retry_failed_sheet_syncs(self, *, limit: int = 50) -> int:
+        """Retry failed Sheet write-backs from persisted verdicts without re-running Gemini."""
+        if self._sheet_writer is None:
+            return 0
+        synced_count = 0
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(SheetSyncLog, Verdict, SourceCompanyRecord, DataSource)
+                    .join(Verdict, SheetSyncLog.verdict_id == Verdict.id)
+                    .join(
+                        SourceCompanyRecord,
+                        SheetSyncLog.source_company_record_id == SourceCompanyRecord.id,
+                    )
+                    .join(DataSource, SourceCompanyRecord.source_id == DataSource.id)
+                    .where(SheetSyncLog.status == "failed")
+                    .order_by(SheetSyncLog.created_at.asc())
+                    .limit(limit)
+                )
+            ).all()
+
+        for sync_log, verdict, src_rec, source in rows:
+            ev_urls: list[str] = []
+            async with self._session_factory() as session:
+                ev_urls = list(
+                    (
+                        await session.execute(
+                            select(EvidenceRecord.source_url)
+                            .join(
+                                VerdictEvidence,
+                                VerdictEvidence.evidence_id == EvidenceRecord.id,
+                            )
+                            .where(VerdictEvidence.verdict_id == verdict.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            row_values = [
+                src_rec.source_row_id,
+                src_rec.source_company_name,
+                src_rec.source_website,
+                verdict.fit in {"fit", "partial_fit"},
+                verdict.fit_score,
+                "ai_company",
+                float(verdict.confidence_score),
+                verdict.reasoning[:1000],
+                "",
+                "",
+                "; ".join(ev_urls),
+                verdict.profile_version,
+                verdict.llm_model,
+                verdict.created_at.isoformat(),
+            ]
+            try:
+                await self._sheet_writer.upsert_verdict(
+                    spreadsheet_id=source.spreadsheet_id,
+                    worksheet_name=self._settings.intelligence_writeback_worksheet,
+                    source_row_id=src_rec.source_row_id,
+                    row_values=row_values,
+                )
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        db_log = await session.get(SheetSyncLog, sync_log.id)
+                        if db_log is not None:
+                            db_log.status = "synced"
+                            db_log.attempt_count += 1
+                            db_log.last_error = None
+                            db_log.synced_at = utc_now()
+                synced_count += 1
+            except Exception as exc:
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        db_log = await session.get(SheetSyncLog, sync_log.id)
+                        if db_log is not None:
+                            db_log.attempt_count += 1
+                            db_log.last_error = str(exc)[:4000]
+        return synced_count
+
+    async def run_batch(
+        self,
+        max_jobs: Optional[int] = None,
+        *,
+        max_seconds: Optional[float] = None,
+    ) -> list[JobExecutionOutcome]:
         limit = max_jobs or self._settings.intelligence_max_jobs_per_run
+        deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         outcomes: list[JobExecutionOutcome] = []
         for _ in range(limit):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             outcome = await self.run_once()
             if outcome is None:
                 break
@@ -670,7 +932,7 @@ class IntelligenceWorker:
         return outcomes
 
 
-async def _main(once: bool) -> None:
+async def _main(once: bool, max_jobs: Optional[int], max_seconds: float) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
     if not settings.gemini_api_key:
@@ -678,7 +940,8 @@ async def _main(once: bool) -> None:
         return
     worker = IntelligenceWorker(get_session_factory(), settings=settings)
     if once:
-        await worker.run_batch()
+        await worker.retry_failed_sheet_syncs()
+        await worker.run_batch(max_jobs=max_jobs, max_seconds=max_seconds)
         await dispose_engine()
         return
 
@@ -688,7 +951,8 @@ async def _main(once: bool) -> None:
         loop.add_signal_handler(sig, stop_event.set)
     try:
         while not stop_event.is_set():
-            outcomes = await worker.run_batch()
+            await worker.retry_failed_sheet_syncs()
+            outcomes = await worker.run_batch(max_jobs=max_jobs, max_seconds=max_seconds)
             if not outcomes:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=5.0)
@@ -700,6 +964,8 @@ async def _main(once: bool) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the Company Intelligence Agent worker")
-    parser.add_argument("--once", action="store_true", help="Process up to max_jobs_per_run and exit")
+    parser.add_argument("--once", action="store_true", help="Drain up to max_jobs within deadline and exit")
+    parser.add_argument("--max-jobs", type=int, default=50, help="Maximum jobs per drain run")
+    parser.add_argument("--max-seconds", type=float, default=600.0, help="Maximum seconds per drain run")
     args = parser.parse_args()
-    asyncio.run(_main(args.once))
+    asyncio.run(_main(args.once, args.max_jobs, args.max_seconds))

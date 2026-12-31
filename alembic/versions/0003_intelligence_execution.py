@@ -124,3 +124,4 @@ def downgrade() -> None:
     op.drop_column("intelligence_jobs", "provider_name")
     op.drop_column("intelligence_jobs", "execution_stage")
     op.drop_column("intelligence_jobs", "lease_generation")
+

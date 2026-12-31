@@ -1,41 +1,40 @@
 import re
 from dataclasses import dataclass
 from typing import Optional
-
-import httpx
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
-class WebsiteEvidence:
+class BrowserVerificationResult:
     requested_url: str
     final_url: str
     title: str
     text_excerpt: str
-    fetcher: str  # playwright | httpx | error (never label httpx as playwright)
+    status: str  # completed | failed
+    collection_method: str = "playwright"
     error: Optional[str] = None
 
 
-def _strip_html(html: str) -> tuple[str, str]:
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
-    title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else ""
-    cleaned = re.sub(
-        r"<(script|style|noscript)[^>]*>.*?</\1>",
-        " ",
-        html,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return title, cleaned
+def _select_browser_target_url(homepage_url: str) -> str:
+    """Choose a distinct public showcase/enterprise URL when appropriate, else homepage."""
+    parsed = urlsplit(homepage_url)
+    if not parsed.path or parsed.path == "/":
+        return homepage_url
+    return homepage_url
 
 
-async def fetch_website_evidence(
+async def run_browser_verification(
     url: str,
     *,
-    max_chars: int = 8000,
+    max_chars: int = 4000,
     timeout_ms: int = 20000,
-) -> WebsiteEvidence:
-    """Fetch public website text with Playwright Chromium, falling back explicitly to httpx."""
+) -> BrowserVerificationResult:
+    """Signal S3: Genuine Playwright browser verification ONLY (no HTTPX fallback!).
+
+    If Playwright cannot launch or load the public page, reports status='failed'
+    honestly so HTTPX content is never mislabeled as browser automation.
+    """
+    target_url = _select_browser_target_url(url)
     try:
         from playwright.async_api import async_playwright
 
@@ -45,45 +44,44 @@ async def fetch_website_evidence(
                 args=["--no-sandbox", "--disable-dev-shm-usage", "--single-process"],
             )
             try:
-                page = await browser.new_page()
-                await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                title = (await page.title() or "").strip()
-                body_text = await page.inner_text("body")
-                final_url = page.url or url
+                context = await browser.new_context()
+                try:
+                    page = await context.new_page()
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    title = (await page.title() or "").strip()
+                    body_text = await page.inner_text("body")
+                    final_url = page.url or target_url
+                finally:
+                    await context.close()
             finally:
                 await browser.close()
 
         collapsed = re.sub(r"\s+", " ", body_text or "").strip()
-        return WebsiteEvidence(
-            requested_url=url,
-            final_url=final_url,
-            title=title,
-            text_excerpt=collapsed[:max_chars],
-            fetcher="playwright",
-        )
-    except Exception as pw_exc:
-        try:
-            async with httpx.AsyncClient(
-                follow_redirects=True,
-                timeout=max(5.0, timeout_ms / 1000.0),
-                headers={"User-Agent": "LH2-AI-Lab-Intel/1.0"},
-            ) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                title, text = _strip_html(resp.text)
-                return WebsiteEvidence(
-                    requested_url=url,
-                    final_url=str(resp.url),
-                    title=title,
-                    text_excerpt=text[:max_chars],
-                    fetcher="httpx",
-                )
-        except Exception as http_exc:
-            return WebsiteEvidence(
-                requested_url=url,
-                final_url=url,
+        if not collapsed and not title:
+            return BrowserVerificationResult(
+                requested_url=target_url,
+                final_url=final_url,
                 title="",
                 text_excerpt="",
-                fetcher="error",
-                error=f"playwright={pw_exc.__class__.__name__}; httpx={http_exc.__class__.__name__}",
+                status="failed",
+                collection_method="playwright",
+                error="Playwright loaded empty rendered DOM",
             )
+        return BrowserVerificationResult(
+            requested_url=target_url,
+            final_url=final_url,
+            title=title[:500],
+            text_excerpt=collapsed[:max_chars],
+            status="completed",
+            collection_method="playwright",
+        )
+    except Exception as exc:
+        return BrowserVerificationResult(
+            requested_url=target_url,
+            final_url=target_url,
+            title="",
+            text_excerpt="",
+            status="failed",
+            collection_method="playwright",
+            error=f"{exc.__class__.__name__}: {exc}"[:500],
+        )

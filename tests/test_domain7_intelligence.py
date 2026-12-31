@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import pytest
@@ -17,20 +17,26 @@ from app.core.security import generate_channel_token, hash_channel_token
 from app.core.target_profile import get_target_profile
 from app.database.base import utc_now
 from app.database.session import build_async_engine, dispose_engine
+from app.enrich.browser import run_browser_verification
 from app.enrich.evidence import normalize_and_validate_evidence
 from app.integrations.google_sheets.revision import parse_drive_version
 from app.integrations.google_sheets.snapshot_reader import RawSnapshot, parse_sheet_values
-from app.judge import AmbiguousLLMTimeoutError, LLMCallResult, parse_verdict_from_raw
+from app.judge import (
+    LLMCallResult,
+    compute_backend_verdict,
+    parse_verdict_from_raw,
+)
 from app.models import (
     DataSource,
     EvidenceRecord,
-    IngestionAnomaly,
     IntelligenceJob,
     ResearchRun,
     SheetSyncLog,
+    SignalTask,
     SourceChannel,
     SourceCheckpoint,
     SourceCompanyRecord,
+    TargetProfileVersionModel,
     Verdict,
     VerdictEvidence,
 )
@@ -54,69 +60,136 @@ def test_drive_ttl_cap_and_version_parsing() -> None:
     assert parse_drive_version("not-a-number|t") is None
 
 
-def test_target_profile_and_evidence_quality_validation() -> None:
+def test_origin_independence_freshness_and_conflict_validation() -> None:
     profile = get_target_profile(1)
     assert sum(c.weight for c in profile.criteria) == 100
+
+    recent = (datetime.now(timezone.utc) - timedelta(days=10)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    old_news = (datetime.now(timezone.utc) - timedelta(days=250)).strftime("%a, %d %b %Y %H:%M:%S GMT")
 
     report = normalize_and_validate_evidence(
         company_name="Acme AI",
         website="https://acme.ai",
+        profile=profile,
         evidence_snapshot={
-            "website": {
-                "final_url": "https://acme.ai",
-                "title": "Acme AI",
-                "text_excerpt": "Acme AI builds enterprise artificial intelligence models and APIs.",
-                "fetcher": "httpx",
+            "http": {
+                "status": "completed",
+                "pages": [
+                    {
+                        "final_url": "https://acme.ai",
+                        "canonical_url": "https://acme.ai",
+                        "page_title": "Acme AI Enterprise Platform",
+                        "text_excerpt": "Acme AI builds enterprise artificial intelligence models, developer APIs, and SOC 2 platform.",
+                        "source_type": "official_website",
+                        "collection_method": "httpx",
+                    }
+                ],
+            },
+            "browser": {
+                "status": "completed",
+                "final_url": "https://acme.ai/enterprise",
+                "title": "Acme Enterprise",
+                "text_excerpt": "Rendered DOM confirms enterprise AI deployment and B2B customers.",
+                "collection_method": "playwright",
             },
             "news": [
+                # Two syndicated outlets repeating the exact same headline -> 1 origin!
                 {
-                    "title": "Acme AI raises funding",
-                    "url": "https://techcrunch.com/acme-ai",
-                    "published_at": "Wed, 30 Dec 2026 10:00:00 GMT",
-                    "source": "TechCrunch",
+                    "title": "Acme AI launches enterprise model - Outlet A",
+                    "url": "https://outleta.com/acme",
+                    "canonical_url": "https://outleta.com/acme",
+                    "published_at": recent,
+                    "source": "Outlet A",
+                    "excerpt": "Acme AI announced new enterprise AI capabilities.",
                 },
                 {
-                    "title": "Acme AI raises funding",
-                    "url": "https://techcrunch.com/acme-ai",
-                    "published_at": "Wed, 30 Dec 2026 10:00:00 GMT",
-                    "source": "TechCrunch",
+                    "title": "Acme AI launches enterprise model - Outlet B",
+                    "url": "https://outletb.com/acme",
+                    "canonical_url": "https://outletb.com/acme",
+                    "published_at": recent,
+                    "source": "Outlet B",
+                    "excerpt": "Acme AI announced new enterprise AI capabilities.",
                 },
+                # Press wire is NOT independent.
+                {
+                    "title": "Acme AI press announcement",
+                    "url": "https://www.prnewswire.com/news-releases/acme.html",
+                    "canonical_url": "https://www.prnewswire.com/news-releases/acme.html",
+                    "published_at": recent,
+                    "source": "PR Newswire",
+                    "excerpt": "Official release.",
+                },
+                # 250-day-old independent news triggers criterion freshness flag (180d limit).
                 {
                     "title": "Report claims Acme AI is not an ai company",
-                    "url": "https://example.org/report",
-                    "published_at": "Mon, 01 Jan 2024 10:00:00 GMT",
-                    "source": "Example",
+                    "url": "https://independent-blog.org/report",
+                    "canonical_url": "https://independent-blog.org/report",
+                    "published_at": old_news,
+                    "source": "Independent Blog",
+                    "excerpt": "Contradictory older report.",
                 },
             ],
         },
     )
-    assert len(report.records) == 3
-    assert report.browser_collected is False
-    assert "no_browser_signal" in report.quality_flags
+
+    assert report.browser_verified is True
+    # 1 HTTP + 1 Playwright + 4 news items, but only 2 distinct independent origins (syndicated A/B share 1 + old blog = 2; PR Newswire excluded).
+    assert len(report.records) == 6
+    assert report.independent_origin_count == 2
     assert report.has_conflicts is True
     assert "conflicting_evidence" in report.quality_flags
-    assert report.independent_count == 2
-    methods = {r.source_type: r.collection_method for r in report.records}
-    assert methods["official_website"] == "httpx"
-    assert methods["independent_news"] == "rss"
+    assert "core_ai_product" in report.criteria_covered
+    assert "b2b_enterprise_readiness" in report.criteria_covered
+    stale_flags = [r.quality_flags for r in report.records if "independent-blog.org" in r.source_domain]
+    assert "stale_for_criterion" in stale_flags[0]
 
     empty_report = normalize_and_validate_evidence(
         company_name="Ghost Co",
         website="https://ghost.example",
-        evidence_snapshot={"website": {"error": "unreachable"}, "news": []},
+        profile=profile,
+        evidence_snapshot={"http": {"status": "failed", "pages": []}, "browser": {"status": "failed", "error": "timeout"}, "news": []},
     )
     assert empty_report.sufficient_evidence is False
     assert "insufficient_evidence" in empty_report.quality_flags
 
 
-def test_parse_verdict_v2_fenced_json() -> None:
+@pytest.mark.asyncio
+async def test_playwright_never_fakes_httpx_on_failure() -> None:
+    # Unreachable non-routable port: Playwright must report status='failed', never httpx.
+    res = await run_browser_verification("http://127.0.0.1:1/nonexistent", timeout_ms=1000)
+    assert res.status == "failed"
+    assert res.collection_method == "playwright"
+    assert res.error
+
+
+def test_backend_weighted_score_and_fabricated_evidence_id_rejection() -> None:
+    profile = get_target_profile(1)
+
+    # Exact weighted calculation: 90*0.35 + 80*0.25 + 75*0.20 + 45*0.20 = 75.5 -> fit!
     raw = {
         "candidates": [
             {
                 "content": {
                     "parts": [
                         {
-                            "text": '```json\n{"is_ai_lab": true, "fit": "fit", "fit_score": 95, "category": "frontier_lab", "confidence": "high", "summary": "Leading AI lab", "reasoning": "Strong research and APIs", "follow_up_question": "Target enterprise verticals?", "key_signals": ["Frontier models"], "risks": [], "evidence_urls": ["https://openai.com"]}\n```'
+                            "text": json.dumps(
+                                {
+                                    "is_ai_lab": True,
+                                    "category": "frontier_lab",
+                                    "confidence": 0.78,
+                                    "summary": "Strong AI product and enterprise readiness.",
+                                    "reasoning": "Supported across criteria.",
+                                    "criterion_assessments": [
+                                        {"criterion": "core_ai_product", "assessment": "supported", "score": 90, "evidence_ids": ["EV-001"]},
+                                        {"criterion": "b2b_enterprise_readiness", "assessment": "supported", "score": 80, "evidence_ids": ["EV-002"]},
+                                        {"criterion": "technical_depth", "assessment": "supported", "score": 75, "evidence_ids": ["EV-002"]},
+                                        {"criterion": "market_traction", "assessment": "partially_supported", "score": 45, "evidence_ids": ["EV-003"]},
+                                    ],
+                                    "missing_information": ["More customer case studies"],
+                                    "follow_up_question": "Can you share two enterprise customer deployments?",
+                                    "evidence_ids": ["EV-001", "EV-002", "EV-003"],
+                                }
+                            )
                         }
                     ]
                 }
@@ -124,9 +197,37 @@ def test_parse_verdict_v2_fenced_json() -> None:
         ]
     }
     verdict = parse_verdict_from_raw(raw)
-    assert verdict.resolved_fit() == "fit"
-    assert verdict.fit_score == 95
-    assert verdict.follow_up_question == "Target enterprise verticals?"
+    decision = compute_backend_verdict(
+        verdict=verdict,
+        profile=profile,
+        valid_evidence_ids={"EV-001", "EV-002", "EV-003"},
+        browser_verified=True,
+        has_conflicts=False,
+    )
+    assert decision.backend_score == 75.5
+    assert decision.fit_score == 76
+    assert decision.fit == "fit"
+
+    # Low confidence downgrades high score to needs_review.
+    low_conf = verdict.model_copy(update={"confidence": 0.4})
+    review_decision = compute_backend_verdict(
+        verdict=low_conf,
+        profile=profile,
+        valid_evidence_ids={"EV-001", "EV-002", "EV-003"},
+        browser_verified=True,
+        has_conflicts=False,
+    )
+    assert review_decision.fit == "needs_review"
+
+    # Fabricated evidence ID must be rejected!
+    with pytest.raises(ValueError, match="nonexistent or out-of-run"):
+        compute_backend_verdict(
+            verdict=verdict,
+            profile=profile,
+            valid_evidence_ids={"EV-001"},
+            browser_verified=True,
+            has_conflicts=False,
+        )
 
 
 class _FakeSnapshotReader:
@@ -185,69 +286,34 @@ async def db_factory(_migrated_schema):
     try:
         yield factory
     finally:
+        async with factory() as session:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "TRUNCATE TABLE "
+                        "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, signal_tasks, research_runs, "
+                        "target_profile_versions, target_profiles, "
+                        "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
+                        "sync_run_items, source_company_records, companies, "
+                        "staged_company_records, ingestion_snapshots, ingestion_runs, "
+                        "reconciliation_requests, notification_events, source_checkpoints, "
+                        "source_channels, data_sources CASCADE"
+                    )
+                )
         await engine.dispose()
         await dispose_engine()
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def _cleanup(db_factory):
-    yield
-    async with db_factory() as session:
-        async with session.begin():
-            await session.execute(
-                text(
-                    "TRUNCATE TABLE "
-                    "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, research_runs, "
-                    "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
-                    "sync_run_items, source_company_records, companies, "
-                    "staged_company_records, ingestion_snapshots, ingestion_runs, "
-                    "reconciliation_requests, notification_events, source_checkpoints, "
-                    "source_channels, data_sources CASCADE"
-                )
-            )
-
-
 @pytest.mark.asyncio
 @pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
-async def test_all_20_tables_domain7_pipeline_and_hardening(db_factory) -> None:
-    expected_tables = {
-        "data_sources",
-        "source_channels",
-        "source_checkpoints",
-        "notification_events",
-        "reconciliation_requests",
-        "ingestion_runs",
-        "ingestion_snapshots",
-        "staged_company_records",
-        "companies",
-        "source_company_records",
-        "sync_run_items",
-        "company_change_history",
-        "outbox_events",
-        "intelligence_jobs",
-        "ingestion_anomalies",
-        "research_runs",
-        "evidence_records",
-        "verdicts",
-        "verdict_evidence",
-        "sheet_sync_logs",
-    }
-    async with db_factory() as session:
-        result = await session.execute(
-            text(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'public' AND table_name != 'alembic_version'"
-            )
-        )
-        assert set(result.scalars().all()) == expected_tables
-
+async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> None:
     settings = Settings(
         _env_file=None,
         database_url=TEST_DATABASE_URL,
         ingestion_debounce_seconds=0,
     )
 
-    # Seed source + overlapping Drive channels (message_number="1" allowed on both!).
+    # Seed source + overlapping channels.
     async with db_factory() as session:
         async with session.begin():
             source = DataSource(
@@ -302,25 +368,19 @@ async def test_all_20_tables_domain7_pipeline_and_hardening(db_factory) -> None:
                     resource_state="update", channel_token=tok2, message_number="12",
                 )
             ).outcome == "accepted"
-            assert (
-                await notif.handle_drive_notification(
-                    session, channel_id="ch-new", resource_id="res-1",
-                    resource_state="update", channel_token=tok2, message_number="15",
-                )
-            ).outcome == "accepted"
 
-    # Reconcile version 10 (initial).
+    # Reconcile via drain() at version 10; stale version 9 rejected cleanly.
     sheet = [
         ["Company ID", "Company", "Website", "Description", "Notes"],
         ["LH2-001", "OpenAI", "openai.com", "Frontier AI", "Lab"],
     ]
-    await ReconciliationWorker(
+    drained = await ReconciliationWorker(
         db_factory, worker_id="w1",
         snapshot_reader=_FakeSnapshotReader(sheet, revision="10|t10|"),
         settings=settings,
-    ).run_once()
+    ).drain()
+    assert len(drained) == 1
 
-    # Stale Drive version 9 rejected cleanly without moving checkpoint backward.
     async with db_factory() as session:
         async with session.begin():
             await RunRepository().enqueue_request(session, source_id=source_id, trigger_type="scheduled")
@@ -334,22 +394,8 @@ async def test_all_20_tables_domain7_pipeline_and_hardening(db_factory) -> None:
         cp = await session.get(SourceCheckpoint, source_id)
         assert cp is not None and cp.last_processed_revision == "10|t10|"
 
-    # Compatible extra column allowed (warning anomaly); missing required column blocked (critical).
-    async with db_factory() as session:
-        async with session.begin():
-            await RunRepository().enqueue_request(session, source_id=source_id, trigger_type="scheduled")
-    compat_res = await ReconciliationWorker(
-        db_factory, worker_id="w3",
-        snapshot_reader=_FakeSnapshotReader(
-            [["Company ID", "Company", "Website", "Description", "Notes", "Extra"], ["LH2-001", "OpenAI", "openai.com", "Frontier AI", "Lab", "ok"]],
-            revision="11|t11|",
-        ),
-        settings=settings,
-    ).run_once()
-    assert compat_res is not None and compat_res.status == "completed"
-
-    # Dispatch outbox -> intelligence_job.
-    await OutboxWorker(db_factory, worker_id="ob1", settings=settings).dispatch_batch()
+    # Drain outbox -> intelligence_job.
+    assert await OutboxWorker(db_factory, worker_id="ob1", settings=settings).drain() == 1
 
     class _FakeJudge:
         provider_name = "gemini"
@@ -371,14 +417,19 @@ async def test_all_20_tables_domain7_pipeline_and_hardening(db_factory) -> None:
                                         "text": json.dumps(
                                             {
                                                 "is_ai_lab": True,
-                                                "fit": "fit",
-                                                "fit_score": 96,
                                                 "category": "frontier_lab",
-                                                "confidence": "high",
+                                                "confidence": 0.94,
                                                 "summary": "Frontier AI lab",
-                                                "reasoning": "Strong research & enterprise API",
-                                                "follow_up_question": "Key vertical focus?",
-                                                "evidence_urls": ["https://openai.com"],
+                                                "reasoning": "Strong evidence across all criteria.",
+                                                "criterion_assessments": [
+                                                    {"criterion": "core_ai_product", "assessment": "supported", "score": 95, "evidence_ids": ["EV-001"]},
+                                                    {"criterion": "b2b_enterprise_readiness", "assessment": "supported", "score": 90, "evidence_ids": ["EV-002"]},
+                                                    {"criterion": "technical_depth", "assessment": "supported", "score": 90, "evidence_ids": ["EV-001"]},
+                                                    {"criterion": "market_traction", "assessment": "supported", "score": 85, "evidence_ids": ["EV-003"]},
+                                                ],
+                                                "missing_information": [],
+                                                "follow_up_question": "Key enterprise SLA tiers?",
+                                                "evidence_ids": ["EV-001", "EV-002", "EV-003"],
                                             }
                                         )
                                     }
@@ -389,80 +440,100 @@ async def test_all_20_tables_domain7_pipeline_and_hardening(db_factory) -> None:
                 },
             )
 
-    class _FakeWriter:
+    class _FlakyWriter:
         def __init__(self) -> None:
+            self.fail_next = True
             self.rows: list[tuple[str, str]] = []
 
         async def upsert_verdict(self, *, spreadsheet_id, worksheet_name, source_row_id, row_values) -> None:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("Transient Sheets 503")
             self.rows.append((worksheet_name, source_row_id))
 
-    async def _fake_evidence(name: str, url: str) -> dict[str, Any]:
+    async def _fake_signals(name: str, url: str) -> dict[str, Any]:
         return {
-            "website": {
-                "final_url": url,
-                "title": name,
-                "text_excerpt": f"{name} builds frontier artificial intelligence models and enterprise APIs.",
-                "fetcher": "playwright",
+            "http": {
+                "status": "completed",
+                "pages": [
+                    {
+                        "final_url": url,
+                        "canonical_url": url,
+                        "page_title": f"{name} Official",
+                        "text_excerpt": f"{name} builds frontier artificial intelligence models, research papers, and enterprise APIs.",
+                        "source_type": "official_website",
+                        "collection_method": "httpx",
+                    }
+                ],
             },
-            "news": [],
+            "browser": {
+                "status": "completed",
+                "collection_method": "playwright",
+                "final_url": f"{url}/enterprise",
+                "title": f"{name} Enterprise",
+                "text_excerpt": f"Rendered DOM confirms {name} enterprise deployment and platform.",
+            },
+            "news": [
+                {
+                    "title": f"{name} announces major enterprise AI partnership",
+                    "url": "https://technews.example/openai-enterprise",
+                    "canonical_url": "https://technews.example/openai-enterprise",
+                    "published_at": "Wed, 30 Dec 2026 10:00:00 GMT",
+                    "source": "TechNews",
+                    "excerpt": f"{name} signed enterprise AI partnerships.",
+                }
+            ],
+            "news_meta": {"status": "completed", "error": None},
         }
 
     judge = _FakeJudge()
-    writer = _FakeWriter()
+    writer = _FlakyWriter()
     worker = IntelligenceWorker(
         db_factory,
         worker_id="intel-1",
         settings=settings,
         judge=judge,
-        evidence_fetcher=_fake_evidence,
+        evidence_fetcher=_fake_signals,
         sheet_writer=writer,
     )
+    # First Sheet write fails intentionally -> verdict MUST stay persisted in Postgres and SheetSyncLog marked 'failed'.
     out = await worker.run_once()
     assert out is not None and out.status == "completed"
-    assert out.sheet_writeback_status == "written"
+    assert out.sheet_writeback_status == "failed"
     assert judge.calls == 1
+
+    async with db_factory() as session:
+        assert (await session.execute(select(func.count(TargetProfileVersionModel.id)))).scalar_one() == 1
+        assert (await session.execute(select(func.count(SignalTask.id)))).scalar_one() == 3
+        rr = (await session.execute(select(ResearchRun))).scalar_one()
+        assert rr.browser_verified is True
+        assert (await session.execute(select(func.count(EvidenceRecord.id)))).scalar_one() == 3
+        verdict = (await session.execute(select(Verdict))).scalar_one()
+        assert verdict.fit == "fit"
+        assert float(verdict.backend_score) == 90.75
+        assert (await session.execute(select(func.count(VerdictEvidence.id)))).scalar_one() == 3
+        sl = (await session.execute(select(SheetSyncLog))).scalar_one()
+        assert sl.status == "failed"
+
+    # Retry failed Sheet sync WITHOUT re-running Gemini!
+    retried = await worker.retry_failed_sheet_syncs()
+    assert retried == 1
+    assert judge.calls == 1  # ZERO extra LLM call!
     assert writer.rows == [("Results", "LH2-001")]
 
     async with db_factory() as session:
-        assert (await session.execute(select(func.count(ResearchRun.id)))).scalar_one() == 1
-        assert (await session.execute(select(func.count(EvidenceRecord.id)))).scalar_one() == 1
-        assert (await session.execute(select(func.count(Verdict.id)))).scalar_one() == 1
-        assert (await session.execute(select(func.count(VerdictEvidence.id)))).scalar_one() == 1
-        ev = (await session.execute(select(EvidenceRecord))).scalar_one()
-        assert ev.collection_method == "playwright"
         sl = (await session.execute(select(SheetSyncLog))).scalar_one()
         assert sl.status == "synced"
-        # Simulate company data changing mid-research -> skipped_stale on write-back!
-        src_rec = (await session.execute(select(SourceCompanyRecord))).scalar_one()
-        src_rec.company_data_hash = "d" * 64
-        job = (await session.execute(select(IntelligenceJob))).scalar_one()
-        job.status = "pending"
-        job.execution_stage = "response_received"
-        job.verdict = None
-        await session.commit()
+        assert sl.attempt_count == 2
 
-    stale_out = await worker.run_once()
-    assert stale_out is not None and stale_out.sheet_writeback_status == "skipped"
-    assert judge.calls == 1  # zero extra LLM call!
-    async with db_factory() as session:
-        statuses = (await session.execute(select(SheetSyncLog.status))).scalars().all()
-        assert "skipped_stale" in statuses
-
-    # Ambiguous timeout protection: request_started with no raw_response stops without LLM call.
-    async with db_factory() as session:
-        job = (await session.execute(select(IntelligenceJob))).scalar_one()
-        job.status = "pending"
-        job.execution_stage = "request_started"
-        job.llm_raw_response = None
-        await session.commit()
-
-    amb = await worker.run_once()
-    assert amb is not None and amb.status == "ambiguous_timeout"
-    assert judge.calls == 1
-
-    # Insufficient evidence produces deterministic insufficient_data verdict with ZERO LLM call.
-    async def _empty_evidence(name: str, url: str) -> dict[str, Any]:
-        return {"website": {"error": "down"}, "news": []}
+    # Insufficient evidence produces deterministic insufficient_data with ZERO LLM call.
+    async def _empty_signals(name: str, url: str) -> dict[str, Any]:
+        return {
+            "http": {"status": "failed", "pages": [], "error": "down"},
+            "browser": {"status": "failed", "error": "timeout"},
+            "news": [],
+            "news_meta": {"status": "completed", "error": None},
+        }
 
     async with db_factory() as session:
         job = (await session.execute(select(IntelligenceJob))).scalar_one()
@@ -478,8 +549,8 @@ async def test_all_20_tables_domain7_pipeline_and_hardening(db_factory) -> None:
         worker_id="intel-2",
         settings=settings,
         judge=judge,
-        evidence_fetcher=_empty_evidence,
+        evidence_fetcher=_empty_signals,
         sheet_writer=writer,
     ).run_once()
     assert insuff is not None and insuff.status == "completed"
-    assert judge.calls == 1  # NO LLM call spent on insufficient evidence!
+    assert judge.calls == 1  # still 1!

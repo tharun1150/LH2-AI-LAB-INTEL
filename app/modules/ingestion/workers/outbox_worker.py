@@ -3,6 +3,7 @@ import asyncio
 import os
 import signal
 import socket
+import time
 import uuid
 from datetime import timedelta
 from typing import Optional
@@ -150,6 +151,25 @@ class OutboxWorker:
         logger.info("Outbox batch processed", extra={"count": len(events), "worker_id": self._worker_id})
         return len(events)
 
+    async def drain(
+        self,
+        *,
+        batch_size: int = 50,
+        max_batches: int = 50,
+        max_seconds: float = 120.0,
+    ) -> int:
+        """Drain ready outbox batches until empty, limit, or deadline."""
+        deadline = time.monotonic() + max_seconds
+        total = 0
+        for _ in range(max_batches):
+            if time.monotonic() >= deadline:
+                break
+            processed = await self.dispatch_batch(batch_size=batch_size)
+            total += processed
+            if processed == 0:
+                break
+        return total
+
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             processed = await self.dispatch_batch()
@@ -163,12 +183,12 @@ class OutboxWorker:
                     continue
 
 
-async def _main(once: bool) -> None:
+async def _main(once: bool, batch_size: int, max_batches: int) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
     worker = OutboxWorker(get_session_factory(), settings=settings)
     if once:
-        await worker.dispatch_batch()
+        await worker.drain(batch_size=batch_size, max_batches=max_batches)
         await dispose_engine()
         return
 
@@ -184,6 +204,8 @@ async def _main(once: bool) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the transactional outbox dispatcher")
-    parser.add_argument("--once", action="store_true", help="Dispatch one batch and exit")
+    parser.add_argument("--once", action="store_true", help="Drain ready outbox batches and exit")
+    parser.add_argument("--batch-size", type=int, default=50)
+    parser.add_argument("--max-batches", type=int, default=50)
     args = parser.parse_args()
-    asyncio.run(_main(args.once))
+    asyncio.run(_main(args.once, args.batch_size, args.max_batches))

@@ -22,6 +22,47 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.database.base import Base, utc_now
 
 
+class TargetProfileModel(Base):
+    __tablename__ = "target_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False, unique=True)
+    active_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
+    )
+
+
+class TargetProfileVersionModel(Base):
+    __tablename__ = "target_profile_versions"
+    __table_args__ = (
+        UniqueConstraint("profile_id", "version", name="uq_target_profile_version"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("target_profiles.id", ondelete="CASCADE", name="fk_tp_versions_profile"),
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    criteria: Mapped[list[Any]] = mapped_column(JSONB, nullable=False)
+    weights: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    thresholds: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    freshness_rules: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    evidence_requirements: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
+    )
+
+
 class ResearchRun(Base):
     __tablename__ = "research_runs"
     __table_args__ = (
@@ -55,6 +96,9 @@ class ResearchRun(Base):
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="started", server_default="started"
     )
+    browser_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )
@@ -62,6 +106,56 @@ class ResearchRun(Base):
         DateTime(timezone=True), nullable=True
     )
     failure_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class SignalTask(Base):
+    __tablename__ = "signal_tasks"
+    __table_args__ = (
+        UniqueConstraint("research_run_id", "signal_key", name="uq_signal_task_run_key"),
+        CheckConstraint(
+            "signal_key IN ('official_website', 'external_market', 'browser_verification')",
+            name="signal_key",
+        ),
+        CheckConstraint(
+            "collection_method IN ('httpx', 'rss', 'playwright')",
+            name="collection_method",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'failed')",
+            name="status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    research_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("research_runs.id", ondelete="CASCADE", name="fk_signal_tasks_research_run"),
+        nullable=False,
+    )
+    signal_key: Mapped[str] = mapped_column(String(40), nullable=False)
+    collection_method: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending", server_default="pending"
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    items_collected: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class EvidenceRecord(Base):
@@ -76,6 +170,10 @@ class EvidenceRecord(Base):
             "collection_method IN ('playwright', 'httpx', 'rss', 'manual')",
             name="collection_method",
         ),
+        CheckConstraint(
+            "verification_status IN ('verified', 'weak', 'rejected')",
+            name="verification_status",
+        ),
         Index("idx_evidence_run_id", "research_run_id"),
     )
 
@@ -88,17 +186,28 @@ class EvidenceRecord(Base):
         nullable=False,
     )
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     source_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    publisher_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    origin_group: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    page_title: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     source_type: Mapped[str] = mapped_column(String(40), nullable=False)
     collection_method: Mapped[str] = mapped_column(String(30), nullable=False)
     signal_type: Mapped[str] = mapped_column(String(50), nullable=False)
     normalized_claim: Mapped[str] = mapped_column(Text, nullable=False)
+    source_excerpt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     raw_content_reference: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     is_independent: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     relevance_score: Mapped[Optional[float]] = mapped_column(Numeric(4, 3), nullable=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="verified", server_default="verified"
+    )
+    criterion_tags: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
     quality_flags: Mapped[list[Any]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
@@ -114,7 +223,7 @@ class Verdict(Base):
     __tablename__ = "verdicts"
     __table_args__ = (
         CheckConstraint(
-            "fit IN ('fit', 'partial_fit', 'not_fit', 'insufficient_data')",
+            "fit IN ('fit', 'partial_fit', 'not_fit', 'needs_review', 'insufficient_data')",
             name="fit",
         ),
         CheckConstraint(
@@ -122,6 +231,10 @@ class Verdict(Base):
             name="confidence",
         ),
         CheckConstraint("fit_score >= 0 AND fit_score <= 100", name="fit_score_range"),
+        CheckConstraint(
+            "confidence_score >= 0 AND confidence_score <= 1",
+            name="confidence_score_range",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -135,7 +248,13 @@ class Verdict(Base):
     )
     fit: Mapped[str] = mapped_column(String(20), nullable=False)
     confidence: Mapped[str] = mapped_column(String(20), nullable=False)
+    confidence_score: Mapped[float] = mapped_column(
+        Numeric(4, 3), nullable=False, default=0.5, server_default="0.500"
+    )
     fit_score: Mapped[int] = mapped_column(Integer, nullable=False)
+    backend_score: Mapped[float] = mapped_column(
+        Numeric(6, 2), nullable=False, default=0.0, server_default="0.00"
+    )
     reasoning: Mapped[str] = mapped_column(Text, nullable=False)
     criterion_assessments: Mapped[list[Any]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")

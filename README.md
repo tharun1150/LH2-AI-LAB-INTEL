@@ -1,8 +1,8 @@
 # LH2 AI Lab Intel
 
-End-to-end **LH2 Company Intelligence Agent** built with FastAPI, PostgreSQL (Neon), SQLAlchemy 2 async, Alembic, Google Sheets/Drive hybrid ingestion, Playwright + RSS evidence collection, Gemini structured evaluation, and idempotent Google Sheets write-back.
+End-to-end **LH2 Company Intelligence Agent** built with FastAPI, PostgreSQL (Neon), SQLAlchemy 2 async, Alembic, Google Sheets/Drive hybrid ingestion, separated HTTPX + RSS + Playwright evidence collection, Gemini structured evaluation with backend Python scoring, and idempotent Google Sheets write-back.
 
-## End-to-End Architecture (7 Domains · 20 Tables · 24 Concepts)
+## End-to-End Architecture (7 Domains · 23 Tables)
 
 ```mermaid
 flowchart TD
@@ -16,16 +16,23 @@ flowchart TD
     G --> H["Staging Tables"]
     H --> I["Set-Based Classification + Anomaly Safeguards"]
     I --> J["Safe Company Sync + Transactional Outbox"]
-    J --> K["Independent Signal Collection (Playwright / HTTPX / RSS)"]
-    K --> L["Evidence Normalization & Quality Validation"]
-    L --> M["Persist Evidence (evidence_records)"]
-    M --> N["Load Target Profile + LLM Evaluation (Gemini)"]
-    N --> O["Structured Verdict Validation"]
-    O --> P["Persist Verdict & Evidence Links (verdicts, verdict_evidence)"]
-    P --> Q["Google Sheets Write-Back (Results Tab + sheet_sync_logs)"]
+    J --> K["Research Run + Immutable Target Profile (target_profiles / target_profile_versions)"]
+    K --> L1["S1: Official Website (httpx + BeautifulSoup)"]
+    K --> L2["S2: External Market & News (rss + article fetch + origin_group)"]
+    K --> L3["S3: Browser Verification (playwright only, no fallback)"]
+    L1 --> M["Evidence Normalization, Provenance, Freshness & Conflict Checks"]
+    L2 --> M
+    L3 --> M
+    M --> N{"Evidence Sufficiency Gate"}
+    N -- No --> O1["Deterministic insufficient_data Verdict (no LLM call)"]
+    N -- Yes --> P["Gemini Evaluation (untrusted-evidence tags + EV-ID citation check)"]
+    P --> Q["Backend Weighted Scoring + Confidence / Browser / Conflict Rules"]
+    Q --> R["Persist Verdicts & Links (verdicts, verdict_evidence)"]
+    O1 --> R
+    R --> S["Idempotent Google Sheets Write-Back (Results Tab + sheet_sync_logs)"]
 ```
 
-### PostgreSQL Schema (20 tables across 7 domains)
+### PostgreSQL Schema (23 tables across 7 domains)
 | Domain | Tables | Count |
 |---|---|---:|
 | 1. Source management | `data_sources`, `source_channels`, `source_checkpoints` | 3 |
@@ -34,40 +41,42 @@ flowchart TD
 | 4. Companies | `companies`, `source_company_records` | 2 |
 | 5. Audit & safety | `sync_run_items`, `company_change_history`, `ingestion_anomalies` | 3 |
 | 6. Downstream work | `outbox_events`, `intelligence_jobs` | 2 |
-| 7. Company intelligence | `research_runs`, `evidence_records`, `verdicts`, `verdict_evidence`, `sheet_sync_logs` | 5 |
+| 7. Company intelligence | `target_profiles`, `target_profile_versions`, `research_runs`, `signal_tasks`, `evidence_records`, `verdicts`, `verdict_evidence`, `sheet_sync_logs` | 8 |
 
 ## Target Profile Definition (Configurable)
 
-Defined in [app/core/target_profile.py](file:///Users/allatharun/LH2-AI-LAB-INTEL/app/core/target_profile.py) (`profile_version = 1`).
+Defined in [app/core/target_profile.py](app/core/target_profile.py) (`profile_version = 1`) and persisted immutably in `target_profiles` / `target_profile_versions`.
 > Note: This is a **configurable example profile** — not a hardcoded assumption about LH2's internal policy.
 
 - **Name:** B2B Enterprise AI & Frontier Labs
 - **Criteria & weights (total 100%):**
   - `core_ai_product` (35%): Core AI/ML product, platform, or research focus
-  - `b2b_enterprise_readiness` (25%): Enterprise offerings, APIs, developer platforms, or commercial deployment
-  - `technical_depth` (20%): Original models, publications, engineering hiring, or differentiation
-  - `market_traction` (20%): Recent independent third-party news, partnerships, adoption, or funding
-- **Decision rules:**
-  - `fit`: `fit_score >= 70`
+  - `b2b_enterprise_readiness` (25%): Enterprise offerings, APIs, security/compliance, or B2B deployments
+  - `technical_depth` (20%): Research publications, technical documentation, benchmarks, or ML engineering hiring
+  - `market_traction` (20%): Independent news coverage, partnerships, enterprise customers, or funding
+- **Backend decision rules (computed in Python in [app/judge.py](app/judge.py)):**
+  - `insufficient_data`: failed evidence sufficiency gate (deterministic, no LLM call)
+  - `needs_review`: >= 2 `unknown` criteria, conflicting evidence, `fit_score >= 70` with `confidence < 0.65`, or `fit_score >= 70` without `browser_verified=True`
+  - `fit`: `fit_score >= 70` with `confidence >= 0.65`, no unresolved conflicts, and `browser_verified=True`
   - `partial_fit`: `40 <= fit_score < 70`
   - `not_fit`: `fit_score < 40`
-  - `insufficient_data`: no quality evidence collected (deterministic, no LLM call)
 
-## Collection Method Honesty
-`evidence_records.collection_method` records the **actual** method used:
-- `playwright` — real headless Chromium browser automation
-- `httpx` — plain HTTP fallback (never labeled `playwright`)
-- `rss` — Google News RSS feed
-- `manual` — manual evidence entry
+## Signal Separation & Collection Method Honesty
+Three tracked `signal_tasks` run per company `ResearchRun`:
+- `official_website` (`collection_method = 'httpx'`): bounded public page fetch + BeautifulSoup extraction
+- `external_market` (`collection_method = 'rss'`): news discovery + underlying article fetch + `origin_group` wire/syndication deduplication
+- `browser_verification` (`collection_method = 'playwright'`): real headless Chromium DOM inspection — never falls back to `httpx` or fakes `playwright` labels (unverified failures are recorded honestly on `signal_tasks`).
+
+`evidence_records.collection_method` also permits `manual` for operator-supplied entries.
 
 ## Deployment Processes
 All processes share this single codebase and connect to Neon Postgres:
 - **API Web Service (Render):** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`
 - **Scheduled Pipeline (GitHub Actions `.github/workflows/pipeline.yml`, every 30 min):**
   1. `python -m scheduler.periodic_scheduler --once` (safety scan + Drive channel renewal + staging retention)
-  2. `python -m app.modules.ingestion.workers.reconciliation_worker --once`
-  3. `python -m app.modules.ingestion.workers.outbox_worker --once`
-  4. `python -m app.pipeline --once` (research → evidence → Gemini verdict → `Results` tab write-back)
+  2. `python -m app.modules.ingestion.workers.reconciliation_worker --once --max-items 100 --max-seconds 300` (drains queued reconciliations)
+  3. `python -m app.modules.ingestion.workers.outbox_worker --once --batch-size 50 --max-batches 50` (drains transactional outbox)
+  4. `python -m app.pipeline --once --max-jobs 50 --max-seconds 600` (retries failed Sheet syncs, drains intelligence jobs -> `Results` tab write-back)
 
 ## Local Setup & Commands
 
@@ -87,7 +96,7 @@ uvicorn app.main:app --reload
 # Unit + API tests (no DB required)
 pytest -v
 
-# Full suite including real PostgreSQL + Alembic roundtrip tests (all 20 tables)
+# Full suite including real PostgreSQL + Alembic roundtrip tests (all 23 tables)
 TEST_DATABASE_URL=postgresql://lh2:lh2@localhost:5432/lh2_test pytest -v
 ```
 
