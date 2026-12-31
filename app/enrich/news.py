@@ -8,7 +8,7 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from app.enrich.http_collector import parse_html_with_bs4
+from app.enrich.http_collector import _safe_get, parse_html_with_bs4
 
 PRESS_WIRE_DOMAINS = (
     "prnewswire.com",
@@ -55,7 +55,9 @@ async def _fetch_article_excerpt(
     client: httpx.AsyncClient, url: str, *, max_chars: int = 1200
 ) -> tuple[str, str]:
     try:
-        resp = await client.get(url)
+        # RSS links are third-party input. Revalidate the destination and every
+        # redirect before fetching article content to prevent SSRF.
+        resp = await _safe_get(client, url)
         if resp.status_code >= 400:
             return url, ""
         content_type = (resp.headers.get("content-type") or "").lower()
@@ -97,7 +99,7 @@ async def fetch_company_news(
     """Signal S2: Discover public news via RSS using requirements keywords + parallel article fetches."""
     try:
         async with httpx.AsyncClient(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=timeout_seconds,
             headers={"User-Agent": "LH2-AI-Lab-Intel/1.0"},
         ) as client:
@@ -105,7 +107,7 @@ async def fetch_company_news(
             for raw_query in build_news_queries(company_name, topic_keywords):
                 query = quote_plus(raw_query)
                 rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
-                resp = await client.get(rss_url)
+                resp = await _safe_get(client, rss_url)
                 resp.raise_for_status()
                 root = ET.fromstring(resp.text)
                 raw_elems = root.findall("./channel/item")[:max_items]

@@ -103,8 +103,10 @@ body {
   border: 1px solid var(--pastel-sky-border);
   color: var(--pastel-sky-text);
   text-decoration: none;
+  font-family: inherit;
   font-size: 0.82rem;
   font-weight: 600;
+  cursor: pointer;
   transition: background 0.15s ease;
 }
 

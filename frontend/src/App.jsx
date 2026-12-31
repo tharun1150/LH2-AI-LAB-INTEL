@@ -54,15 +54,41 @@ export default function App() {
   const adminKeyInputRef = useRef(null);
   const pendingActionRef = useRef(false);
 
+  const clearStoredAdminKey = useCallback((reasonText = "") => {
+    try {
+      window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    } catch {
+      // Ignore private-browsing storage restrictions
+    }
+    setAdminKey("");
+    setShowKeyPrompt(true);
+    if (reasonText) {
+      setBanner({ text: reasonText, error: true });
+    }
+  }, []);
+
   const fetchLive = useCallback(
     async ({ recordTick = false } = {}) => {
+      if (!adminKey.trim()) {
+        setShowKeyPrompt(true);
+        setLoading(false);
+        return;
+      }
       const params = new URLSearchParams();
       if (fitFilter) params.set("fit", fitFilter);
       if (searchText.trim()) params.set("search", searchText.trim());
-      params.set("limit", "500");
+      params.set("limit", "1000");
 
       try {
-        const res = await fetch(`/api/v1/dashboard/live?${params.toString()}`);
+        const res = await fetch(`/api/v1/dashboard/live?${params.toString()}`, {
+          headers: { "X-Admin-API-Key": adminKey.trim() }
+        });
+        if (res.status === 401 || res.status === 403) {
+          clearStoredAdminKey(
+            "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+          );
+          return;
+        }
         if (!res.ok) {
           const errBody = await res.json().catch(() => ({}));
           throw new Error(errBody.detail || `HTTP ${res.status}`);
@@ -97,14 +123,23 @@ export default function App() {
         setLoading(false);
       }
     },
-    [fitFilter, searchText]
+    [adminKey, clearStoredAdminKey, fitFilter, searchText]
   );
 
   const fetchSheetStatus = useCallback(async (force = false) => {
+    if (!adminKey.trim()) return;
     setCheckingSheet(true);
     try {
       const qs = force ? "?force=true" : "";
-      const res = await fetch(`/api/v1/dashboard/sheet-status${qs}`);
+      const res = await fetch(`/api/v1/dashboard/sheet-status${qs}`, {
+        headers: { "X-Admin-API-Key": adminKey.trim() }
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearStoredAdminKey(
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+        );
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       setSheetStatus(data);
@@ -113,12 +148,17 @@ export default function App() {
     } finally {
       setCheckingSheet(false);
     }
-  }, []);
+  }, [adminKey, clearStoredAdminKey]);
 
   useEffect(() => {
+    if (!adminKey.trim()) {
+      setShowKeyPrompt(true);
+      setLoading(false);
+      return;
+    }
     fetchLive({ recordTick: true });
     fetchSheetStatus(false);
-  }, [fetchLive, fetchSheetStatus]);
+  }, [adminKey, fetchLive, fetchSheetStatus]);
 
   // 30-second countdown tick + faster 5s background refresh while queue is actively running
   const isQueueActive = Boolean(
@@ -128,7 +168,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!autoRefresh) return undefined;
+    if (!autoRefresh || !adminKey.trim()) return undefined;
     const secondTimer = setInterval(() => {
       setTickCountdown((prev) => {
         if (prev <= 1) {
@@ -140,15 +180,15 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(secondTimer);
-  }, [autoRefresh, fetchLive, fetchSheetStatus]);
+  }, [adminKey, autoRefresh, fetchLive, fetchSheetStatus]);
 
   useEffect(() => {
-    if (!autoRefresh || !isQueueActive) return undefined;
+    if (!autoRefresh || !isQueueActive || !adminKey.trim()) return undefined;
     const fastTimer = setInterval(() => {
       fetchLive({ recordTick: false });
     }, 5000);
     return () => clearInterval(fastTimer);
-  }, [autoRefresh, isQueueActive, fetchLive]);
+  }, [adminKey, autoRefresh, isQueueActive, fetchLive]);
 
   async function submitPipelineQueue(keyToUse) {
     setRunningPipeline(true);
@@ -163,9 +203,11 @@ export default function App() {
         body: JSON.stringify({ enqueue_sources: true })
       });
       const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        setShowKeyPrompt(true);
-        throw new Error("Invalid X-Admin-API-Key. Please re-enter it.");
+      if (res.status === 401 || res.status === 403) {
+        clearStoredAdminKey(
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+        );
+        return;
       }
       if (!res.ok) {
         throw new Error(data.detail || `HTTP ${res.status}`);
@@ -212,12 +254,50 @@ export default function App() {
     }
   }
 
+  async function handleOpenJson() {
+    const key = adminKey.trim();
+    if (!key) {
+      setShowKeyPrompt(true);
+      setTimeout(() => adminKeyInputRef.current?.focus(), 50);
+      return;
+    }
+    try {
+      const res = await fetch("/api/v1/dashboard/live?limit=1000", {
+        headers: { "X-Admin-API-Key": key }
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearStoredAdminKey(
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+        );
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const blobUrl = URL.createObjectURL(blob);
+      window.open(blobUrl, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      setBanner({ text: `Unable to open JSON snapshot: ${err.message}`, error: true });
+    }
+  }
+
   async function openCompanyDetail(row) {
     setSelectedCompany(row);
     setCompanyDetail(null);
-    if (!row.source_record_id) return;
+    if (!row.source_record_id || !adminKey.trim()) return;
     try {
-      const res = await fetch(`/api/v1/companies/${encodeURIComponent(row.source_record_id)}`);
+      const res = await fetch(`/api/v1/companies/${encodeURIComponent(row.source_record_id)}`, {
+        headers: { "X-Admin-API-Key": adminKey.trim() }
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearStoredAdminKey(
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+        );
+        return;
+      }
       if (res.ok) {
         const detail = await res.json();
         setCompanyDetail(detail);
@@ -270,12 +350,12 @@ export default function App() {
           </button>
           <a className="nav-pill" href="/docs" target="_blank" rel="noreferrer">OpenAPI</a>
           <a className="nav-pill" href="/health" target="_blank" rel="noreferrer">Health</a>
-          <a className="nav-pill" href="/api/v1/dashboard/live" target="_blank" rel="noreferrer">JSON</a>
+          <button type="button" className="nav-pill" onClick={handleOpenJson}>JSON</button>
           <button
             type="button"
             className="btn-ghost-sm"
             onClick={() => setShowKeyPrompt((v) => !v)}
-            title="Set or update hidden X-Admin-API-Key used for Queue Run"
+            title="Set or update the admin key used for dashboard reads and queue actions"
           >
             {adminKey ? "Key Ready" : "Admin Key"}
           </button>
@@ -286,20 +366,33 @@ export default function App() {
         <section className="card key-popover">
           <form className="controls-bar" onSubmit={handleSaveKey}>
             <span className="small-muted" style={{ fontWeight: 600 }}>
-              X-Admin-API-Key (needed only to queue a pipeline run; stored for this tab):
+              Unlock dashboard &mdash; enter <code>ADMIN_API_KEY</code> from your <code>.env</code> file (hidden after save, kept for this tab):
             </span>
             <input
               ref={adminKeyInputRef}
               className="input-control"
               type="password"
-              placeholder="Paste ADMIN_API_KEY..."
+              autoComplete="current-password"
+              placeholder="Paste ADMIN_API_KEY from .env..."
               value={keyDraft}
               onChange={(e) => setKeyDraft(e.target.value)}
               style={{ minWidth: "240px" }}
             />
             <button type="submit" className="btn btn-start-mint">
-              Save &amp; Continue
+              {adminKey ? "Update Key" : "Unlock Dashboard"}
             </button>
+            {adminKey ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setKeyDraft("");
+                  clearStoredAdminKey("");
+                }}
+              >
+                Clear Key
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn"
@@ -468,6 +561,12 @@ export default function App() {
                     Loading live Google Sheet telemetry...
                   </td>
                 </tr>
+              ) : !adminKey.trim() ? (
+                <tr>
+                  <td colSpan="12" className="small-muted" style={{ padding: "1.5rem" }}>
+                    Dashboard is locked. Paste <code>ADMIN_API_KEY</code> from your <code>.env</code> file above to load Google Sheet &amp; Postgres telemetry.
+                  </td>
+                </tr>
               ) : visibleItems.length === 0 ? (
                 <tr>
                   <td colSpan="12" className="small-muted" style={{ padding: "1.5rem" }}>
@@ -478,7 +577,7 @@ export default function App() {
                 visibleItems.map((row) => {
                   const siteHref = safeUrl(row.website);
                   return (
-                    <tr key={row.source_row_id} onClick={() => openCompanyDetail(row)}>
+                    <tr key={row.source_record_id || row.source_row_id} onClick={() => openCompanyDetail(row)}>
                       <td className="td-sheet num-tabular">{row.row_order}</td>
                       <td className="td-sheet">
                         <strong>{row.source_row_id}</strong>

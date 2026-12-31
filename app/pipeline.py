@@ -562,6 +562,11 @@ class IntelligenceWorker:
                 return min(self._settings.intelligence_max_llm_calls_per_day, provider_capacity)
         return self._settings.intelligence_max_llm_calls_per_day
 
+    @staticmethod
+    def _next_budget_reset_at() -> datetime:
+        now = utc_now()
+        return datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=1)
+
     async def _within_cost_budget(
         self,
         session: AsyncSession,
@@ -876,7 +881,7 @@ class IntelligenceWorker:
                     ok_budget, budget_reason = await self._within_cost_budget(session, company_id)
                     if not ok_budget:
                         job.status = "pending"
-                        job.available_at = utc_now() + timedelta(hours=1)
+                        job.available_at = self._next_budget_reset_at()
                         job.locked_by = None
                         job.lease_expires_at = None
                         job.last_error = budget_reason
@@ -2225,7 +2230,7 @@ class IntelligenceWorker:
                                 if job is not None:
                                     job.execution_stage = "evidence_collected"
                                     job.status = "pending"
-                                    job.available_at = utc_now() + timedelta(hours=1)
+                                    job.available_at = self._next_budget_reset_at()
                                     job.last_error = reason
                                     job.locked_by = None
                                     job.lease_expires_at = None

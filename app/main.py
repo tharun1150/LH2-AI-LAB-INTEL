@@ -44,7 +44,10 @@ def root(request: Request) -> Any:
     if "text/html" in accept:
         index_file = FRONTEND_DIST_DIR / "index.html"
         if index_file.is_file():
-            return FileResponse(index_file)
+            return FileResponse(
+                index_file,
+                headers={"Cache-Control": "no-store, max-age=0"},
+            )
         return HTMLResponse(
             content="<h1>LH2 AI Lab Intel</h1><p>Frontend bundle not built. Run: cd frontend && npm install && npm run build</p>",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

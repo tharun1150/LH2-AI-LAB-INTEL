@@ -45,6 +45,7 @@ def test_root_serves_json_and_html() -> None:
     html_resp = client.get("/", headers={"Accept": "text/html"})
     assert html_resp.status_code == 200
     assert "text/html" in html_resp.headers["content-type"]
+    assert "no-store" in html_resp.headers.get("cache-control", "")
     assert "LH2 AI Lab Intel" in html_resp.text
 
     asset_match = re.search(r'src="(/assets/[^"]+\.js)"', html_resp.text)

@@ -5,7 +5,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -113,6 +113,70 @@ def _serialize_verdict_summary(
     }
 
 
+def _latest_job_rows():
+    ranked = (
+        select(
+            IntelligenceJob.source_record_id.label("source_record_id"),
+            IntelligenceJob.id.label("job_id"),
+            func.row_number()
+            .over(
+                partition_by=IntelligenceJob.source_record_id,
+                order_by=(IntelligenceJob.created_at.desc(), IntelligenceJob.id.desc()),
+            )
+            .label("row_number"),
+        )
+        .subquery()
+    )
+    return (
+        select(ranked.c.source_record_id, ranked.c.job_id)
+        .where(ranked.c.row_number == 1)
+        .subquery()
+    )
+
+
+def _latest_run_rows():
+    ranked = (
+        select(
+            ResearchRun.source_company_record_id.label("source_record_id"),
+            ResearchRun.id.label("run_id"),
+            func.row_number()
+            .over(
+                partition_by=ResearchRun.source_company_record_id,
+                order_by=(ResearchRun.started_at.desc(), ResearchRun.id.desc()),
+            )
+            .label("row_number"),
+        )
+        .subquery()
+    )
+    return (
+        select(ranked.c.source_record_id, ranked.c.run_id)
+        .where(ranked.c.row_number == 1)
+        .subquery()
+    )
+
+
+def _latest_verdict_rows(latest_runs):
+    ranked = (
+        select(
+            latest_runs.c.source_record_id,
+            Verdict.id.label("verdict_id"),
+            func.row_number()
+            .over(
+                partition_by=latest_runs.c.source_record_id,
+                order_by=(Verdict.created_at.desc(), Verdict.id.desc()),
+            )
+            .label("row_number"),
+        )
+        .join(Verdict, Verdict.research_run_id == latest_runs.c.run_id)
+        .subquery()
+    )
+    return (
+        select(ranked.c.source_record_id, ranked.c.verdict_id)
+        .where(ranked.c.row_number == 1)
+        .subquery()
+    )
+
+
 @router.get("/companies", dependencies=[Depends(require_admin_api_key)])
 async def list_companies(
     fit: Optional[
@@ -123,46 +187,9 @@ async def list_companies(
     session: AsyncSession = Depends(get_api_db_session),
 ) -> dict[str, Any]:
     """List companies using only each record's latest job, run, and verdict."""
-    latest_jobs = (
-        select(
-            IntelligenceJob.source_record_id.label("source_record_id"),
-            IntelligenceJob.id.label("job_id"),
-        )
-        .distinct(IntelligenceJob.source_record_id)
-        .order_by(
-            IntelligenceJob.source_record_id,
-            IntelligenceJob.created_at.desc(),
-            IntelligenceJob.id.desc(),
-        )
-        .subquery()
-    )
-    latest_runs = (
-        select(
-            ResearchRun.source_company_record_id.label("source_record_id"),
-            ResearchRun.id.label("run_id"),
-        )
-        .distinct(ResearchRun.source_company_record_id)
-        .order_by(
-            ResearchRun.source_company_record_id,
-            ResearchRun.started_at.desc(),
-            ResearchRun.id.desc(),
-        )
-        .subquery()
-    )
-    latest_verdicts = (
-        select(
-            latest_runs.c.source_record_id,
-            Verdict.id.label("verdict_id"),
-        )
-        .join(Verdict, Verdict.research_run_id == latest_runs.c.run_id)
-        .distinct(latest_runs.c.source_record_id)
-        .order_by(
-            latest_runs.c.source_record_id,
-            Verdict.created_at.desc(),
-            Verdict.id.desc(),
-        )
-        .subquery()
-    )
+    latest_jobs = _latest_job_rows()
+    latest_runs = _latest_run_rows()
+    latest_verdicts = _latest_verdict_rows(latest_runs)
     stmt = (
         select(SourceCompanyRecord, IntelligenceJob, ResearchRun, Verdict)
         .select_from(SourceCompanyRecord)
@@ -501,11 +528,29 @@ async def trigger_pipeline_run(
 
 
 async def _load_queue_state(session: AsyncSession) -> dict[str, Any]:
+    now = utc_now()
     active_reconcile = int(
         (
             await session.execute(
                 select(func.count(ReconciliationRequest.id)).where(
-                    ReconciliationRequest.status.in_(("pending", "running", "retry"))
+                    or_(
+                        ReconciliationRequest.status == "running",
+                        and_(
+                            ReconciliationRequest.status.in_(("pending", "retry")),
+                            ReconciliationRequest.available_at <= now,
+                        ),
+                    )
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    scheduled_reconcile = int(
+        (
+            await session.execute(
+                select(func.count(ReconciliationRequest.id)).where(
+                    ReconciliationRequest.status.in_(("pending", "retry")),
+                    ReconciliationRequest.available_at > now,
                 )
             )
         ).scalar_one()
@@ -515,7 +560,19 @@ async def _load_queue_state(session: AsyncSession) -> dict[str, Any]:
         (
             await session.execute(
                 select(func.count(IntelligenceJob.id)).where(
-                    IntelligenceJob.status == "pending"
+                    IntelligenceJob.status == "pending",
+                    IntelligenceJob.available_at <= now,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    scheduled_jobs = int(
+        (
+            await session.execute(
+                select(func.count(IntelligenceJob.id)).where(
+                    IntelligenceJob.status == "pending",
+                    IntelligenceJob.available_at > now,
                 )
             )
         ).scalar_one()
@@ -534,7 +591,9 @@ async def _load_queue_state(session: AsyncSession) -> dict[str, Any]:
     return {
         "reconcile_active": active_reconcile > 0,
         "pending_reconcile_requests": active_reconcile,
+        "scheduled_reconcile_requests": scheduled_reconcile,
         "pending_jobs": pending_jobs,
+        "scheduled_jobs": scheduled_jobs,
         "running_jobs": running_jobs,
     }
 
@@ -735,47 +794,9 @@ async def get_live_dashboard(
             )
         ).scalar_one_or_none() or latest_ingestion
 
-    latest_jobs = (
-        select(
-            IntelligenceJob.source_record_id.label("source_record_id"),
-            IntelligenceJob.id.label("job_id"),
-        )
-        .distinct(IntelligenceJob.source_record_id)
-        .order_by(
-            IntelligenceJob.source_record_id,
-            IntelligenceJob.created_at.desc(),
-            IntelligenceJob.id.desc(),
-        )
-        .subquery()
-    )
-    latest_runs = (
-        select(
-            ResearchRun.source_company_record_id.label("source_record_id"),
-            ResearchRun.id.label("run_id"),
-        )
-        .distinct(ResearchRun.source_company_record_id)
-        .order_by(
-            ResearchRun.source_company_record_id,
-            ResearchRun.started_at.desc(),
-            ResearchRun.id.desc(),
-        )
-        .subquery()
-    )
-    latest_verdicts = (
-        select(
-            ResearchRun.source_company_record_id.label("source_record_id"),
-            Verdict.id.label("verdict_id"),
-            Verdict.fit.label("fit"),
-        )
-        .join(Verdict, Verdict.research_run_id == ResearchRun.id)
-        .distinct(ResearchRun.source_company_record_id)
-        .order_by(
-            ResearchRun.source_company_record_id,
-            Verdict.created_at.desc(),
-            Verdict.id.desc(),
-        )
-        .subquery()
-    )
+    latest_jobs = _latest_job_rows()
+    latest_runs = _latest_run_rows()
+    latest_verdicts = _latest_verdict_rows(latest_runs)
 
     def latest_rows_query():
         return (
