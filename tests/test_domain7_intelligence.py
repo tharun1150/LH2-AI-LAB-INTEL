@@ -15,11 +15,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api import intelligence_routes
 from app.api.intelligence_routes import (
+    get_connect_snapshot_reader,
     get_probe_service,
     get_runtime_session_factory,
     get_runtime_settings,
 )
-from app.services.sheet_probe import SheetProbeService
+from app.services.sheet_probe import (
+    SheetProbeService,
+    extract_spreadsheet_id,
+    get_service_account_email,
+)
 from app.core.config import Settings
 from app.core.security import generate_channel_token, hash_channel_token
 from app.core.target_profile import get_target_profile
@@ -27,6 +32,7 @@ from app.database.base import utc_now
 from app.database.session import build_async_engine, dispose_engine
 from app.enrich.browser import run_browser_verification
 from app.enrich.evidence import normalize_and_validate_evidence
+from app.integrations.google_sheets.client import PermanentGoogleAPIError
 from app.integrations.google_sheets.revision import parse_drive_version
 from app.integrations.google_sheets.snapshot_reader import RawSnapshot, parse_sheet_values
 from app.integrations.google_sheets.writer import RESULTS_HEADERS, build_results_row
@@ -1019,3 +1025,197 @@ def test_custom_company_requirements_txt_flows_to_evidence_and_prompt(tmp_path) 
     )
     assert "Healthcare Payments SaaS" in prompt
     assert "hospitals with HIPAA compliance" in prompt
+
+
+def test_extract_spreadsheet_id_and_service_account_email() -> None:
+    assert (
+        extract_spreadsheet_id(
+            "https://docs.google.com/spreadsheets/d/1DjAPj7IetVKDPNxUP7qxHaiwNXEdXgkpLvAwQPaMLSo/edit?gid=0#gid=0"
+        )
+        == "1DjAPj7IetVKDPNxUP7qxHaiwNXEdXgkpLvAwQPaMLSo"
+    )
+    assert (
+        extract_spreadsheet_id("1DjAPj7IetVKDPNxUP7qxHaiwNXEdXgkpLvAwQPaMLSo")
+        == "1DjAPj7IetVKDPNxUP7qxHaiwNXEdXgkpLvAwQPaMLSo"
+    )
+    with pytest.raises(ValueError):
+        extract_spreadsheet_id("https://example.com/not-a-sheet")
+
+    cfg = Settings(
+        _env_file=None,
+        google_service_account_json=json.dumps(
+            {
+                "type": "service_account",
+                "client_email": "bot@project.iam.gserviceaccount.com",
+                "private_key": "SECRET-DO-NOT-EXPOSE",
+            }
+        ),
+    )
+    assert get_service_account_email(cfg) == "bot@project.iam.gserviceaccount.com"
+    assert get_service_account_email(Settings(_env_file=None, google_service_account_json=None)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_connect_and_switch_google_sheet_source_isolates_dashboard(
+    db_factory, monkeypatch
+) -> None:
+    sa_json = json.dumps(
+        {
+            "type": "service_account",
+            "client_email": "svc@lh2-test.iam.gserviceaccount.com",
+            "private_key": "PRIVATE-KEY-NEVER-EXPOSED",
+        }
+    )
+    test_settings = Settings(
+        _env_file=None,
+        database_url=TEST_DATABASE_URL,
+        admin_api_key="connect-test-key",
+        google_sheet_id="1AlphaSheet_1234567890",
+        google_service_account_json=sa_json,
+        ingestion_debounce_seconds=0,
+    )
+    alpha_rows = [
+        ["Company ID", "Company", "Website", "Description", "Notes"],
+        ["A-001", "Alpha Seed", "alphaseed.example", "Seed company", "Note A"],
+    ]
+    beta_rows = [
+        ["Company ID", "Company", "Website", "Description", "Notes"],
+        ["B-001", "Beta NewCo", "betanewco.example", "New sheet company", "Note B"],
+    ]
+
+    async with db_factory() as session:
+        async with session.begin():
+            src = DataSource(
+                name="Alpha Sheet",
+                provider="google_sheets",
+                spreadsheet_id="1AlphaSheet_1234567890",
+                worksheet_name="Sheet1",
+                range_config={"range": "A:E"},
+                status="active",
+            )
+            session.add(src)
+            await session.flush()
+            await RunRepository().enqueue_request(
+                session, source_id=src.id, trigger_type="manual"
+            )
+
+    await ReconciliationWorker(
+        db_factory,
+        worker_id="connect-reconcile",
+        snapshot_reader=_FakeSnapshotReader(alpha_rows, revision="1|t1|"),
+        settings=test_settings,
+    ).drain()
+
+    class _DynamicReader:
+        def __init__(self) -> None:
+            self.fail_beta = True
+
+        async def read_snapshot(
+            self,
+            *,
+            spreadsheet_id: str,
+            worksheet_name: str,
+            range_config: dict[str, Any],
+            column_mapping: Optional[dict[str, str]] = None,
+            required_columns: Optional[list[str]] = None,
+        ) -> RawSnapshot:
+            if spreadsheet_id == "1BetaSheet_1234567890" and self.fail_beta:
+                raise PermanentGoogleAPIError("The caller does not have permission")
+            rows = beta_rows if spreadsheet_id == "1BetaSheet_1234567890" else alpha_rows
+            return await _FakeSnapshotReader(rows, revision="2|t2|").read_snapshot(
+                spreadsheet_id=spreadsheet_id,
+                worksheet_name=worksheet_name,
+                range_config=range_config,
+                column_mapping=column_mapping,
+                required_columns=required_columns,
+            )
+
+    dynamic_reader = _DynamicReader()
+    isolated_probe = SheetProbeService(cache_ttl_seconds=25.0)
+    monkeypatch.setattr("app.core.security.get_settings", lambda: test_settings)
+    app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
+    app.dependency_overrides[get_runtime_settings] = lambda: test_settings
+    app.dependency_overrides[get_probe_service] = lambda: isolated_probe
+    app.dependency_overrides[get_connect_snapshot_reader] = lambda: dynamic_reader
+    headers = {"X-Admin-API-Key": "connect-test-key"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as api:
+            assert (
+                await api.post(
+                    "/api/v1/sources/connect",
+                    json={"sheet_url_or_id": "1BetaSheet_1234567890"},
+                )
+            ).status_code == 401
+
+            bad_url = await api.post(
+                "/api/v1/sources/connect",
+                headers=headers,
+                json={"sheet_url_or_id": "https://example.com/bad"},
+            )
+            assert bad_url.status_code == 422
+
+            # Permission error keeps Alpha active and reports the sharing email safely.
+            denied = await api.post(
+                "/api/v1/sources/connect",
+                headers=headers,
+                json={
+                    "sheet_url_or_id": "https://docs.google.com/spreadsheets/d/1BetaSheet_1234567890/edit?gid=0#gid=0",
+                    "name": "Beta Batch",
+                },
+            )
+            assert denied.status_code == 400
+            assert "svc@lh2-test.iam.gserviceaccount.com" in denied.json()["detail"]
+            assert "PRIVATE-KEY-NEVER-EXPOSED" not in denied.text
+
+            sources_before = await api.get("/api/v1/sources", headers=headers)
+            assert sources_before.status_code == 200
+            assert sources_before.json()["items"][0]["spreadsheet_id"] == "1AlphaSheet_1234567890"
+            assert sources_before.json()["items"][0]["status"] == "active"
+
+            # Grant access and connect Beta Sheet with enqueue_sync=True.
+            dynamic_reader.fail_beta = False
+            connected = await api.post(
+                "/api/v1/sources/connect",
+                headers=headers,
+                json={
+                    "sheet_url_or_id": "https://docs.google.com/spreadsheets/d/1BetaSheet_1234567890/edit?gid=0#gid=0",
+                    "name": "Beta Batch",
+                    "worksheet_name": "Sheet1",
+                    "range": "A:E",
+                    "enqueue_sync": True,
+                },
+            )
+            assert connected.status_code == 200
+            conn_body = connected.json()
+            assert conn_body["status"] == "connected"
+            assert conn_body["source"]["spreadsheet_id"] == "1BetaSheet_1234567890"
+            assert conn_body["reconciliation_request_id"] is not None
+            assert conn_body["probe"]["new_count"] == 1
+
+            # Dashboard live isolates strictly to active Beta source until synced (0 rows, not Alpha's row).
+            live_beta = await api.get("/api/v1/dashboard/live", headers=headers)
+            assert live_beta.status_code == 200
+            live_beta_json = live_beta.json()
+            assert live_beta_json["sheet"]["spreadsheet_id"] == "1BetaSheet_1234567890"
+            assert live_beta_json["sheet"]["service_account_email"] == "svc@lh2-test.iam.gserviceaccount.com"
+            assert live_beta_json["progress"]["total_companies"] == 0
+            assert live_beta_json["items"] == []
+
+            # Switching back to Alpha restores Alpha's existing row immediately.
+            switch_back = await api.post(
+                "/api/v1/sources/connect",
+                headers=headers,
+                json={"sheet_url_or_id": "1AlphaSheet_1234567890", "enqueue_sync": False},
+            )
+            assert switch_back.status_code == 200
+            live_alpha = await api.get("/api/v1/dashboard/live", headers=headers)
+            assert live_alpha.status_code == 200
+            assert live_alpha.json()["sheet"]["spreadsheet_id"] == "1AlphaSheet_1234567890"
+            assert live_alpha.json()["progress"]["total_companies"] == 1
+            assert live_alpha.json()["items"][0]["company_name"] == "Alpha Seed"
+    finally:
+        app.dependency_overrides.clear()

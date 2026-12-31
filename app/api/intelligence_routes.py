@@ -12,6 +12,11 @@ from app.core.config import Settings, get_settings
 from app.core.security import require_admin_api_key
 from app.database.base import utc_now
 from app.database.session import get_session_factory
+from app.integrations.google_sheets.client import (
+    PermanentGoogleAPIError,
+    TransientGoogleAPIError,
+)
+from app.integrations.google_sheets.snapshot_reader import SnapshotReader
 from app.integrations.google_sheets.writer import format_sheet_timestamp
 from app.judge import derive_browser_verification_status
 from app.models.company_intelligence import (
@@ -33,7 +38,9 @@ from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
 from app.services.sheet_probe import (
     SheetProbeService,
+    connect_and_activate_source,
     ensure_active_sources,
+    get_service_account_email,
     sheet_probe_service,
 )
 
@@ -59,6 +66,10 @@ def get_probe_service() -> SheetProbeService:
     return sheet_probe_service
 
 
+def get_connect_snapshot_reader() -> Optional[SnapshotReader]:
+    return None
+
+
 async def get_api_db_session(
     factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),
 ) -> AsyncIterator[AsyncSession]:
@@ -69,6 +80,14 @@ async def get_api_db_session(
 class PipelineRunRequest(BaseModel):
     source_id: Optional[uuid.UUID] = None
     enqueue_sources: bool = True
+
+
+class ConnectSheetRequest(BaseModel):
+    sheet_url_or_id: str
+    name: Optional[str] = None
+    worksheet_name: str = "Sheet1"
+    range: str = "A:E"
+    enqueue_sync: bool = False
 
 
 async def _evidence_urls_by_verdict(
@@ -527,6 +546,112 @@ async def trigger_pipeline_run(
     }
 
 
+@router.get("/sources", dependencies=[Depends(require_admin_api_key)])
+async def list_sources(
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),
+    settings: Settings = Depends(get_runtime_settings),
+) -> dict[str, Any]:
+    """List registered Google Sheet sources and non-secret service account sharing email."""
+    await ensure_active_sources(session_factory, settings)
+    tz_name = settings.sheet_timezone
+    async with session_factory() as session:
+        sources = list(
+            (
+                await session.execute(
+                    select(DataSource).order_by(DataSource.updated_at.desc(), DataSource.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        counts_rows = (
+            await session.execute(
+                select(
+                    SourceCompanyRecord.source_id,
+                    func.count(SourceCompanyRecord.id),
+                )
+                .where(SourceCompanyRecord.source_status != "inactive")
+                .group_by(SourceCompanyRecord.source_id)
+            )
+        ).all()
+        count_by_source = {src_id: int(cnt) for src_id, cnt in counts_rows}
+
+        run_rows = (
+            await session.execute(
+                select(IngestionRun).order_by(IngestionRun.started_at.desc())
+            )
+        ).scalars().all()
+        last_run_by_source: dict[uuid.UUID, IngestionRun] = {}
+        for r in run_rows:
+            last_run_by_source.setdefault(r.source_id, r)
+
+        ordered = sorted(sources, key=lambda s: (0 if s.status == "active" else 1))
+        items = []
+        for s in ordered:
+            last_run = last_run_by_source.get(s.id)
+            items.append(
+                {
+                    "source_id": str(s.id),
+                    "name": s.name,
+                    "spreadsheet_id": s.spreadsheet_id,
+                    "sheet_url": f"https://docs.google.com/spreadsheets/d/{s.spreadsheet_id}/edit",
+                    "worksheet_name": s.worksheet_name,
+                    "range": str((s.range_config or {}).get("range") or settings.google_sheets_range),
+                    "status": s.status,
+                    "record_count": count_by_source.get(s.id, 0),
+                    "last_synced_at": format_sheet_timestamp(
+                        (last_run.completed_at or last_run.started_at) if last_run else None,
+                        tz_name,
+                    ),
+                    "last_sync_status": last_run.status if last_run else None,
+                }
+            )
+    return {
+        "service_account_email": get_service_account_email(settings),
+        "items": items,
+    }
+
+
+@router.post("/sources/connect", dependencies=[Depends(require_admin_api_key)])
+async def connect_google_sheet_source(
+    body: ConnectSheetRequest,
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),
+    settings: Settings = Depends(get_runtime_settings),
+    probe_service: SheetProbeService = Depends(get_probe_service),
+    snapshot_reader: Optional[SnapshotReader] = Depends(get_connect_snapshot_reader),
+) -> dict[str, Any]:
+    """Verify read access to a Google Sheet URL/ID and switch it to active primary source."""
+    try:
+        return await connect_and_activate_source(
+            session_factory,
+            settings,
+            sheet_url_or_id=body.sheet_url_or_id,
+            name=body.name,
+            worksheet_name=body.worksheet_name,
+            range_str=body.range,
+            enqueue_sync=body.enqueue_sync,
+            snapshot_reader=snapshot_reader,
+            probe_service=probe_service,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except PermanentGoogleAPIError as exc:
+        email = get_service_account_email(settings)
+        hint = f" Share the Sheet as Editor with {email}." if email else ""
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{exc}{hint}",
+        ) from exc
+    except TransientGoogleAPIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Temporary Google API failure: {exc}",
+        ) from exc
+
+
 async def _load_queue_state(session: AsyncSession) -> dict[str, Any]:
     now = utc_now()
     active_reconcile = int(
@@ -622,6 +747,7 @@ async def _load_window_metrics(
     *,
     now: datetime,
     remaining_rows: int,
+    source_id: Optional[uuid.UUID] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cutoff_30s = now - timedelta(seconds=30)
     cutoff_30m = now - timedelta(minutes=30)
@@ -631,13 +757,14 @@ async def _load_window_metrics(
             return None
         return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
-    sync_rows = (
-        await session.execute(
-            select(SyncRunItem.classification, SyncRunItem.created_at).where(
-                SyncRunItem.created_at >= cutoff_30m
-            )
+    sync_stmt = select(SyncRunItem.classification, SyncRunItem.created_at).where(
+        SyncRunItem.created_at >= cutoff_30m
+    )
+    if source_id is not None:
+        sync_stmt = sync_stmt.join(IngestionRun, SyncRunItem.run_id == IngestionRun.id).where(
+            IngestionRun.source_id == source_id
         )
-    ).all()
+    sync_rows = (await session.execute(sync_stmt)).all()
     new_30s = changed_30s = unchanged_30s = 0
     new_30m = changed_30m = unchanged_30m = 0
     for classification, created_at in sync_rows:
@@ -656,20 +783,21 @@ async def _load_window_metrics(
             if in_30s:
                 unchanged_30s += 1
 
-    job_rows = (
-        await session.execute(
-            select(
-                IntelligenceJob.status,
-                IntelligenceJob.completed_at,
-                IntelligenceJob.created_at,
-            ).where(
-                or_(
-                    IntelligenceJob.completed_at >= cutoff_30m,
-                    IntelligenceJob.created_at >= cutoff_30m,
-                )
-            )
+    job_stmt = select(
+        IntelligenceJob.status,
+        IntelligenceJob.completed_at,
+        IntelligenceJob.created_at,
+    ).where(
+        or_(
+            IntelligenceJob.completed_at >= cutoff_30m,
+            IntelligenceJob.created_at >= cutoff_30m,
         )
-    ).all()
+    )
+    if source_id is not None:
+        job_stmt = job_stmt.join(
+            SourceCompanyRecord, IntelligenceJob.source_record_id == SourceCompanyRecord.id
+        ).where(SourceCompanyRecord.source_id == source_id)
+    job_rows = (await session.execute(job_stmt)).all()
     done_30s = failed_30s = 0
     done_30m = failed_30m = 0
     for j_status, comp_at, created_at in job_rows:
@@ -686,13 +814,19 @@ async def _load_window_metrics(
             if in_30s:
                 failed_30s += 1
 
-    verdict_rows_30m = (
-        await session.execute(
-            select(Verdict.fit, func.count(Verdict.id))
-            .where(Verdict.created_at >= cutoff_30m)
-            .group_by(Verdict.fit)
+    verdict_stmt = select(Verdict.fit, func.count(Verdict.id)).where(
+        Verdict.created_at >= cutoff_30m
+    )
+    if source_id is not None:
+        verdict_stmt = (
+            verdict_stmt.join(ResearchRun, Verdict.research_run_id == ResearchRun.id)
+            .join(
+                SourceCompanyRecord,
+                ResearchRun.source_company_record_id == SourceCompanyRecord.id,
+            )
+            .where(SourceCompanyRecord.source_id == source_id)
         )
-    ).all()
+    verdict_rows_30m = (await session.execute(verdict_stmt.group_by(Verdict.fit))).all()
     fit_counts_30m = {
         "fit": 0,
         "partial_fit": 0,
@@ -778,13 +912,12 @@ async def get_live_dashboard(
                 .limit(1)
             )
         ).scalar_one_or_none()
-    if latest_ingestion is None:
+    else:
         latest_ingestion = (
             await session.execute(
                 select(IngestionRun).order_by(IngestionRun.started_at.desc()).limit(1)
             )
         ).scalar_one_or_none()
-    if latest_completed_ingestion is None:
         latest_completed_ingestion = (
             await session.execute(
                 select(IngestionRun)
@@ -799,7 +932,7 @@ async def get_live_dashboard(
     latest_verdicts = _latest_verdict_rows(latest_runs)
 
     def latest_rows_query():
-        return (
+        q = (
             select(SourceCompanyRecord, IntelligenceJob, ResearchRun, Verdict)
             .select_from(SourceCompanyRecord)
             .outerjoin(
@@ -819,6 +952,9 @@ async def get_live_dashboard(
             .outerjoin(Verdict, Verdict.id == latest_verdicts.c.verdict_id)
             .where(SourceCompanyRecord.source_status != "inactive")
         )
+        if primary_source is not None:
+            q = q.where(SourceCompanyRecord.source_id == primary_source.id)
+        return q
 
     stats_rows = (
         await session.execute(
@@ -1099,6 +1235,7 @@ async def get_live_dashboard(
         session,
         now=now,
         remaining_rows=remaining_rows,
+        source_id=primary_source.id if primary_source is not None else None,
     )
 
     return {
@@ -1108,6 +1245,7 @@ async def get_live_dashboard(
             "name": primary_source.name if primary_source else "Google Sheet Input",
             "spreadsheet_id": spreadsheet_id,
             "sheet_url": sheet_url,
+            "service_account_email": get_service_account_email(settings),
             "worksheet_name": (
                 primary_source.worksheet_name
                 if primary_source

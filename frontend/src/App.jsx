@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ChangeBarChart from "./components/ChangeBarChart.jsx";
+import ConnectSheetModal from "./components/ConnectSheetModal.jsx";
 import EtaPieChart from "./components/EtaPieChart.jsx";
 import Last30MinPieChart from "./components/Last30MinPieChart.jsx";
 import SheetSyncBanner from "./components/SheetSyncBanner.jsx";
@@ -51,6 +52,9 @@ export default function App() {
   const [banner, setBanner] = useState({ text: "", error: false });
   const [selectedCompany, setSelectedCompany] = useState(null);
   const [companyDetail, setCompanyDetail] = useState(null);
+  const [showConnectModal, setShowConnectModal] = useState(false);
+  const [sourcesList, setSourcesList] = useState([]);
+  const [serviceAccountEmail, setServiceAccountEmail] = useState(null);
   const adminKeyInputRef = useRef(null);
   const pendingActionRef = useRef(false);
 
@@ -307,6 +311,61 @@ export default function App() {
     }
   }
 
+  const fetchSources = useCallback(async () => {
+    if (!adminKey.trim()) return;
+    try {
+      const res = await fetch("/api/v1/sources", {
+        headers: { "X-Admin-API-Key": adminKey.trim() }
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearStoredAdminKey(
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+        );
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      setSourcesList(data.items || []);
+      if (data.service_account_email) {
+        setServiceAccountEmail(data.service_account_email);
+      }
+    } catch {
+      // Non-fatal source list refresh error
+    }
+  }, [adminKey, clearStoredAdminKey]);
+
+  const handleOpenConnectModal = useCallback(() => {
+    if (!adminKey.trim()) {
+      setShowKeyPrompt(true);
+      setTimeout(() => adminKeyInputRef.current?.focus(), 50);
+      return;
+    }
+    setShowConnectModal(true);
+    fetchSources();
+  }, [adminKey, fetchSources]);
+
+  const handleSheetConnected = useCallback(
+    async (result) => {
+      setShowConnectModal(false);
+      setSelectedCompany(null);
+      setFitFilter("");
+      setSearchText("");
+      if (result.probe) {
+        setSheetStatus(result.probe);
+      }
+      setBanner({
+        text: result.message || "Google Sheet connected and activated cleanly.",
+        error: false
+      });
+      await Promise.all([
+        fetchLive({ recordTick: false }),
+        fetchSheetStatus(true),
+        fetchSources()
+      ]);
+    },
+    [fetchLive, fetchSheetStatus, fetchSources]
+  );
+
   const sheet = live?.sheet;
   const items = live?.items || [];
   const fitCounts = live?.fit_breakdown || {};
@@ -416,6 +475,13 @@ export default function App() {
           ) : (
             <span className="tab-chip">Google Sheet Not Configured</span>
           )}
+          <button
+            type="button"
+            className="btn btn-start-mint"
+            onClick={handleOpenConnectModal}
+          >
+            + Connect / Switch Sheet
+          </button>
           <div>
             <div className="small-muted">
               Last Sync: <strong>{sheet?.last_synced_at || "Not synced yet"}</strong>
@@ -648,6 +714,17 @@ export default function App() {
           </table>
         </div>
       </section>
+
+      <ConnectSheetModal
+        open={showConnectModal}
+        onClose={() => setShowConnectModal(false)}
+        sources={sourcesList}
+        activeSpreadsheetId={sheet?.spreadsheet_id || ""}
+        serviceAccountEmail={serviceAccountEmail || sheet?.service_account_email || null}
+        adminKey={adminKey}
+        onConnected={handleSheetConnected}
+        onUnauthorized={(msg) => clearStoredAdminKey(msg)}
+      />
 
       {selectedCompany ? (
         <div className="modal-backdrop" onClick={() => setSelectedCompany(null)}>
