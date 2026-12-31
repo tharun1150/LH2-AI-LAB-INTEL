@@ -28,10 +28,14 @@ HEADER_ALIASES: dict[str, str] = {
     "company_name": "company_name",
     "name": "company_name",
     "website": "website",
+    "website_url": "website",
+    "website url": "website",
     "url": "website",
     "domain": "website",
     "description": "description",
     "notes": "notes",
+    "linkedin_url": "notes",
+    "linkedin url": "notes",
 }
 
 REQUIRED_CANONICAL_HEADERS = ("source_row_id", "company_name", "website")
@@ -114,12 +118,17 @@ def parse_sheet_values(
     required_columns: Optional[list[str]] = None,
 ) -> RawSnapshot:
     """Validate headers against schema mapping and parse raw sheet values."""
-    if not values:
+    header_idx: Optional[int] = None
+    for idx, row_values in enumerate(values):
+        if any(str(cell).strip() for cell in row_values if cell is not None):
+            header_idx = idx
+            break
+    if header_idx is None:
         raise SnapshotSchemaError(
             f"Worksheet '{worksheet_name}' in spreadsheet '{spreadsheet_id}' returned no header row"
         )
 
-    raw_headers = [str(cell) if cell is not None else "" for cell in values[0]]
+    raw_headers = [str(cell) if cell is not None else "" for cell in values[header_idx]]
     canonical_headers = tuple(normalize_header_name(h, column_mapping) for h in raw_headers)
     required = tuple(required_columns) if required_columns else REQUIRED_CANONICAL_HEADERS
     missing_headers = [h for h in required if h not in canonical_headers]
@@ -129,7 +138,7 @@ def parse_sheet_values(
         )
 
     parsed_rows: list[RawSnapshotRow] = []
-    for idx, row_values in enumerate(values[1:], start=2):
+    for idx, row_values in enumerate(values[header_idx + 1 :], start=header_idx + 2):
         if not any(str(cell).strip() for cell in row_values if cell is not None):
             continue
         raw_record: dict[str, Any] = {}

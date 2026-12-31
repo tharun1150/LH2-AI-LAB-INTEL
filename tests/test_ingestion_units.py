@@ -277,3 +277,26 @@ def test_unverified_revision_custom_schema_mapping_and_anomaly_thresholds() -> N
     types = {a.anomaly_type for a in anomalies}
     assert {"unverified_consistency", "row_count_drop", "missing_spike", "invalid_spike", "duplicate_spike"} <= types
     assert any(a.hold_deletions for a in anomalies)
+
+
+def test_parse_sheet_values_supports_leading_blank_rows_and_url_aliases() -> None:
+    now = datetime.now(timezone.utc)
+    snap = parse_sheet_values(
+        spreadsheet_id="sheet-1",
+        worksheet_name="Sheet1",
+        values=[
+            [],
+            [],
+            ["company_id", "company_name", "website_url", "linkedin_url"],
+            ["CMP-001", "Sarvam AI", "https://www.sarvam.ai", "https://linkedin.com/company/sarvam-ai/"],
+        ],
+        source_revision="v2",
+        started_read_at=now,
+        completed_read_at=now,
+    )
+    assert snap.headers == ("source_row_id", "company_name", "website", "notes")
+    assert len(snap.rows) == 1
+    assert snap.rows[0].row_number == 4
+    assert snap.rows[0].raw_data["source_row_id"] == "CMP-001"
+    assert snap.rows[0].raw_data["website"] == "https://www.sarvam.ai"
+    assert snap.rows[0].raw_data["notes"] == "https://linkedin.com/company/sarvam-ai/"
