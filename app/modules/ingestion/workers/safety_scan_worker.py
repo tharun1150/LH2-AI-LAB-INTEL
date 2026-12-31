@@ -74,12 +74,17 @@ class SafetyScanWorker:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
-            await self.enqueue_all_active_sources()
+            sleep_seconds = float(self._settings.ingestion_safety_scan_interval_seconds)
             try:
-                await asyncio.wait_for(
-                    stop_event.wait(),
-                    timeout=self._settings.ingestion_safety_scan_interval_seconds,
+                await self.enqueue_all_active_sources()
+            except Exception as exc:
+                logger.exception(
+                    "Safety scan iteration failed; retrying shortly",
+                    extra={"error": str(exc)},
                 )
+                sleep_seconds = min(30.0, sleep_seconds)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=sleep_seconds)
             except asyncio.TimeoutError:
                 continue
 

@@ -43,3 +43,11 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+      - name: Verify Alembic schema parity
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+        run: alembic check
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config -q

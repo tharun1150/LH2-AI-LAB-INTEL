@@ -77,7 +77,18 @@ class ReconciliationWorker:
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         logger.info("Starting reconciliation worker", extra={"worker_id": self._worker_id})
         while not stop_event.is_set():
-            outcome = await self.run_once()
+            try:
+                outcome = await self.run_once()
+            except Exception as exc:
+                logger.exception(
+                    "Reconciliation worker iteration failed; backing off",
+                    extra={"worker_id": self._worker_id, "error": str(exc)},
+                )
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    continue
+                continue
             if outcome is None:
                 try:
                     await asyncio.wait_for(

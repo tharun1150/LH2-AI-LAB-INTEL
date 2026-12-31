@@ -106,9 +106,26 @@ TEST_DATABASE_URL=postgresql://lh2:lh2@localhost:5432/lh2_test pytest -v
 
 CI (`.github/workflows/ci.yml`) runs the full suite against PostgreSQL 16 on every push and PR to `main`.
 
-## Docker
+## Docker & Docker Compose
 
-`Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble`, matching `playwright==1.66.1` in `requirements.txt`. Always update both together.
+`Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble` (matching `playwright==1.66.1` in `requirements.txt`), runs as non-root `pwuser`, and exposes a `/health` `HEALTHCHECK`. Always update the Playwright base image tag and `requirements.txt` together.
+
+Run the complete multi-service stack (`migrate` -> `api`, `scheduler`, `reconciliation-worker`, `outbox-worker`, `intelligence-worker`) against your configured `.env` database (Neon) or an optional local Postgres container:
+
+```bash
+# 1. Start the full daemon stack (uses DATABASE_URL from .env, plus host Ollama if enabled)
+docker compose up -d --build
+
+# 2. Check container status & API health
+docker compose ps
+curl http://localhost:8000/health/ready
+
+# 3. Or run a single end-to-end batch pass (matches .github/workflows/pipeline.yml)
+docker compose --profile once run --rm pipeline-once
+
+# 4. Or run completely self-contained with local Docker Postgres
+DOCKER_DATABASE_URL=postgresql://lh2:lh2@postgres:5432/lh2_intel docker compose --profile local-db up -d --build
+```
 
 ## Throughput Optimizations (Free-Tier Stack)
 Implemented inside the existing FastAPI + Neon PostgreSQL (`SKIP LOCKED`) stack with **no paid Redis/Celery/Kafka dependency**:

@@ -1,0 +1,176 @@
+x-app-env: &app-env
+  DATABASE_URL: ${DOCKER_DATABASE_URL:-${DATABASE_URL:-postgresql://lh2:lh2@postgres:5432/lh2_intel}}
+  LOCAL_LLM_BASE_URL: ${DOCKER_LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+  PYTHONUNBUFFERED: "1"
+
+x-app-base: &app-base
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: lh2-ai-lab-intel:local
+  init: true
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  # Optional local Postgres for completely offline/self-contained runs:
+  #   DOCKER_DATABASE_URL=postgresql://lh2:lh2@postgres:5432/lh2_intel docker compose --profile local-db up -d --build
+  postgres:
+    profiles: ["local-db"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lh2}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lh2}
+      POSTGRES_DB: ${POSTGRES_DB:-lh2_intel}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-lh2} -d $${POSTGRES_DB:-lh2_intel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional containerized Ollama for Linux hosts without host Ollama:
+  #   DOCKER_LOCAL_LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile local-llm up -d
+  ollama:
+    profiles: ["local-llm"]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OLLAMA_HOST_PORT:-11435}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+  # One-shot Alembic migration runner gating the API and all background workers.
+  migrate:
+    <<: *app-base
+    restart: "no"
+    environment:
+      <<: *app-env
+    command:
+      - sh
+      - -c
+      - |
+        for i in 1 2 3 4 5 6; do
+          alembic upgrade head && exit 0
+          echo "Database not ready for migration (attempt $$i/6); retrying in 2s..."
+          sleep 2
+        done
+        exit 1
+    healthcheck:
+      disable: true
+
+  # FastAPI web server, interactive UI, Drive push webhook, and on-demand /api/v1/pipeline/run endpoint.
+  api:
+    <<: *app-base
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${PORT:-8000}:${PORT:-8000}"
+    shm_size: "512mb"
+    stop_grace_period: 30s
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "${API_DB_POOL_SIZE:-3}"
+      DB_MAX_OVERFLOW: "${API_DB_MAX_OVERFLOW:-5}"
+    command: ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+
+  # Periodic safety scan (30m default), 24h Drive channel renewal, and staging row cleanup daemon.
+  scheduler:
+    <<: *app-base
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 15s
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "2"
+    command: ["python", "-m", "scheduler.periodic_scheduler"]
+    healthcheck:
+      disable: true
+
+  # Polls reconciliation_requests with SKIP LOCKED + lease fencing; syncs Google Sheets snapshots to Postgres.
+  reconciliation-worker:
+    <<: *app-base
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "3"
+    command: ["python", "-m", "app.modules.ingestion.workers.reconciliation_worker"]
+    healthcheck:
+      disable: true
+
+  # Dispatches transactional outbox_events into durable, idempotent intelligence_jobs.
+  outbox-worker:
+    <<: *app-base
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 20s
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "3"
+    command: ["python", "-m", "app.modules.ingestion.workers.outbox_worker"]
+    healthcheck:
+      disable: true
+
+  # Runs S1 HTTPX + S2 RSS + S3 Playwright Chromium verification, quota-aware LLM judging, and 3-tab Sheets sync.
+  intelligence-worker:
+    <<: *app-base
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    shm_size: "512mb"
+    stop_grace_period: 60s
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "5"
+      INTELLIGENCE_BROWSER_MAX_PAGES: "${INTELLIGENCE_BROWSER_MAX_PAGES:-3}"
+    command: ["python", "-m", "app.pipeline"]
+    healthcheck:
+      disable: true
+
+  # Manual one-shot single-pass runner matching .github/workflows/pipeline.yml:
+  #   docker compose --profile once run --rm pipeline-once
+  pipeline-once:
+    <<: *app-base
+    profiles: ["once"]
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    shm_size: "512mb"
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "5"
+      INTELLIGENCE_BROWSER_MAX_PAGES: "${INTELLIGENCE_BROWSER_MAX_PAGES:-3}"
+    command:
+      - sh
+      - -c
+      - |
+        python -m scheduler.periodic_scheduler --once && \
+        python -m app.modules.ingestion.workers.reconciliation_worker --once --max-items 100 --max-seconds 300 && \
+        python -m app.modules.ingestion.workers.outbox_worker --once --batch-size 50 --max-batches 50 && \
+        python -m app.pipeline --once --max-jobs 50 --max-seconds 600
+    healthcheck:
+      disable: true
+
+volumes:
+  postgres_data:
+  ollama_data:

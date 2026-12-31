@@ -2770,8 +2770,15 @@ async def _main(once: bool, max_jobs: Optional[int], max_seconds: float) -> None
         loop.add_signal_handler(sig, stop_event.set)
     try:
         while not stop_event.is_set():
-            await worker.retry_failed_sheet_syncs()
-            outcomes = await worker.run_batch(max_jobs=max_jobs, max_seconds=max_seconds)
+            outcomes = []
+            try:
+                await worker.retry_failed_sheet_syncs()
+                outcomes = await worker.run_batch(max_jobs=max_jobs, max_seconds=max_seconds)
+            except Exception as exc:
+                logger.exception(
+                    "Intelligence worker iteration failed; backing off",
+                    extra={"error": str(exc)},
+                )
             if not outcomes:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=5.0)

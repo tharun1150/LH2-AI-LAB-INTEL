@@ -24,6 +24,16 @@ jobs:
       FALLBACK_LLM_API_KEY: ${{ secrets.FALLBACK_LLM_API_KEY }}
       FALLBACK_LLM_BASE_URL: ${{ secrets.FALLBACK_LLM_BASE_URL }}
       FALLBACK_LLM_MODEL: ${{ secrets.FALLBACK_LLM_MODEL }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.1-flash-lite' }}
+      GROQ_MODEL: ${{ vars.GROQ_MODEL || 'openai/gpt-oss-120b' }}
+      CEREBRAS_MODEL: ${{ vars.CEREBRAS_MODEL || 'llama-3.3-70b' }}
+      OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || 'nvidia/nemotron-3.5-lightning:free' }}
+      SHEET_TIMEZONE: ${{ vars.SHEET_TIMEZONE || 'Asia/Kolkata' }}
+      INTELLIGENCE_WRITEBACK_WORKSHEET: ${{ vars.INTELLIGENCE_WRITEBACK_WORKSHEET || 'Results' }}
+      INTELLIGENCE_WRITEBACK_SOURCE_SHEET: ${{ vars.INTELLIGENCE_WRITEBACK_SOURCE_SHEET || 'true' }}
+      INTELLIGENCE_EVIDENCE_WORKSHEET: ${{ vars.INTELLIGENCE_EVIDENCE_WORKSHEET || 'Evidence' }}
+      INTELLIGENCE_RUNS_WORKSHEET: ${{ vars.INTELLIGENCE_RUNS_WORKSHEET || 'Pipeline Runs' }}
+      LOCAL_LLM_ENABLED: "false"
 
     steps:
       - name: Checkout repository
@@ -41,6 +51,9 @@ jobs:
       - name: Install Chromium for Playwright
         if: env.GEMINI_API_KEY != '' || env.GROQ_API_KEY != '' || env.CEREBRAS_API_KEY != '' || env.OPENROUTER_API_KEY != '' || env.FALLBACK_LLM_API_KEY != ''
         run: playwright install --with-deps chromium
+
+      - name: 0. Apply database migrations
+        run: alembic upgrade head
 
       - name: 1. Safety scan, channel renewal & staging retention
         run: python -m scheduler.periodic_scheduler --once
