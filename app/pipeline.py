@@ -178,12 +178,17 @@ def has_any_llm_key(settings: Settings) -> bool:
                 and settings.fallback_llm_base_url
                 and settings.fallback_llm_model
             ),
+            bool(
+                settings.local_llm_enabled
+                and settings.local_llm_base_url
+                and settings.local_llm_model
+            ),
         ]
     )
 
 
 def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
-    """Build RPM/TPM-aware gateway across up to 5 distinct free-tier providers (1 key each)."""
+    """Build RPM/TPM-aware gateway across up to 5 free-tier APIs plus optional local LLM (Ollama)."""
     providers: list[tuple[CompanyJudge, ProviderQuotaState]] = []
 
     if settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here":
@@ -268,6 +273,33 @@ def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
                     ),
                 )
             )
+
+    if (
+        settings.local_llm_enabled
+        and settings.local_llm_base_url
+        and settings.local_llm_model
+    ):
+        local_adapter = OpenAICompatibleJudge(
+            provider_name=settings.local_llm_provider_name,
+            api_key=settings.local_llm_api_key,
+            base_url=settings.local_llm_base_url,
+            model=settings.local_llm_model,
+            timeout_seconds=settings.local_llm_timeout_seconds,
+            max_evidence_chars=settings.intelligence_max_evidence_chars,
+            requirements_path=settings.company_requirements_path,
+        )
+        providers.append(
+            (
+                local_adapter,
+                ProviderQuotaState(
+                    name=settings.local_llm_provider_name,
+                    model=settings.local_llm_model,
+                    rpm_limit=settings.local_llm_rpm_limit,
+                    tpm_limit=settings.local_llm_tpm_limit,
+                    daily_limit=settings.local_llm_daily_limit,
+                ),
+            )
+        )
 
     if not providers:
         # Keep placeholder Gemini judge so callers get clean PermanentLLMError if misconfigured.

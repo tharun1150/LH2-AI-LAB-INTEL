@@ -444,3 +444,61 @@ async def test_five_distinct_providers_gateway_and_round_robin() -> None:
     assert any(k.startswith("cerebras:") for k in keys)
     assert any(k.startswith("openrouter:") for k in keys)
     assert any(k.startswith("fallback:") for k in keys)
+
+
+@pytest.mark.asyncio
+async def test_local_ollama_provider_optional_and_connect_error_fails_over(monkeypatch) -> None:
+    import httpx
+    from app.judge import OpenAICompatibleJudge
+    from app.pipeline import build_default_llm_gateway, has_any_llm_key
+
+    # Disabled by default so Render/CI never hit localhost
+    disabled = Settings(_env_file=None, gemini_api_key=None)
+    assert has_any_llm_key(disabled) is False
+
+    # Enabled works even without any cloud API key
+    local_only = Settings(_env_file=None, gemini_api_key=None, local_llm_enabled=True)
+    assert has_any_llm_key(local_only) is True
+    gw = build_default_llm_gateway(local_only)
+    assert gw.provider_count == 1
+    assert list(gw.snapshot().keys()) == ["ollama:qwen2.5:3b"]
+
+    # Unreachable local server triggers clean cooldown failover instead of crashing the batch
+    async def _fail_connect(self, *args, **kwargs):
+        raise httpx.ConnectError("Connection refused")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fail_connect)
+    local_adapter = OpenAICompatibleJudge(
+        provider_name="ollama",
+        api_key=None,
+        base_url="http://localhost:11434/v1",
+        model="qwen2.5:3b",
+    )
+
+    class _CloudFallback:
+        provider_name = "gemini"
+        provider_model = "gemini-3.1-flash-lite"
+
+        async def evaluate(self, **kwargs):
+            return LLMCallResult(
+                provider_name="gemini",
+                provider_model="gemini-3.1-flash-lite",
+                provider_request_id="cloud-1",
+                raw_response={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            )
+
+        async def evaluate_batch(self, **kwargs):
+            return await self.evaluate(**kwargs)
+
+    failover_gw = QuotaAwareLLMGateway(
+        [
+            (local_adapter, ProviderQuotaState("ollama", "qwen2.5:3b", rpm_limit=30, tpm_limit=100000, daily_limit=5000)),
+            (_CloudFallback(), ProviderQuotaState("gemini", "gemini-3.1-flash-lite", rpm_limit=10, tpm_limit=200000, daily_limit=100)),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    res = await failover_gw.evaluate(
+        company_name="Acme", website="https://acme.ai", evidence_package={}, profile_version=1
+    )
+    assert res.provider_name == "gemini"
+    assert failover_gw.snapshot()["ollama:qwen2.5:3b"]["cooldown_remaining_s"] > 0

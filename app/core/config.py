@@ -113,6 +113,17 @@ class Settings(BaseSettings):
     fallback_llm_tpm_limit: int = Field(default=100000, ge=1000)
     fallback_llm_daily_limit: int = Field(default=500, ge=1)
 
+    # Optional local OpenAI-compatible LLM (e.g. Ollama / LM Studio; disabled by default for Render/CI)
+    local_llm_enabled: bool = False
+    local_llm_provider_name: str = "ollama"
+    local_llm_base_url: str = "http://localhost:11434/v1"
+    local_llm_model: str = "qwen2.5:3b"
+    local_llm_api_key: Optional[str] = "ollama"
+    local_llm_timeout_seconds: int = Field(default=120, ge=10)
+    local_llm_rpm_limit: int = Field(default=30, ge=1)
+    local_llm_tpm_limit: int = Field(default=100000, ge=1000)
+    local_llm_daily_limit: int = Field(default=5000, ge=1)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

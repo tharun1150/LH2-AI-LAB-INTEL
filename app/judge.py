@@ -489,13 +489,13 @@ def parse_batch_verdicts_from_raw(
 
 
 class OpenAICompatibleJudge:
-    """Zero-dependency fallback adapter for OpenAI-compatible free tiers (Groq/Cerebras/OpenRouter)."""
+    """Zero-dependency adapter for OpenAI-compatible endpoints (Groq/Cerebras/OpenRouter/Ollama)."""
 
     def __init__(
         self,
         *,
         provider_name: str,
-        api_key: str,
+        api_key: Optional[str],
         base_url: str,
         model: str,
         timeout_seconds: int = 60,
@@ -517,13 +517,19 @@ class OpenAICompatibleJudge:
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": prompt}],
         }
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         try:
             async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
                 resp = await client.post(
                     f"{self._base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    headers=headers,
                     json=body,
                 )
+        except httpx.ConnectError as exc:
+            raise RateLimitLLMError(
+                f"{self.provider_name} unreachable at {self._base_url}: {exc}",
+                retry_after_seconds=60,
+            ) from exc
         except httpx.TimeoutException as exc:
             raise AmbiguousLLMTimeoutError(f"{self.provider_name} timed out: {exc}") from exc
 
