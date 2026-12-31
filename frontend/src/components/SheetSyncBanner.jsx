@@ -33,7 +33,7 @@ export default function SheetSyncBanner({
     variantClass = "sync-strip sync-running";
   } else if (pendingCount > 0 || missingCount > 0) {
     variantClass = "sync-strip sync-pending";
-  } else if (probeStatus === "error" || probeStatus === "unconfigured") {
+  } else if (probeStatus === "error" || probeStatus === "unconfigured" || invalidCount > 0) {
     variantClass = "sync-strip sync-warn";
   }
 
@@ -89,21 +89,43 @@ export default function SheetSyncBanner({
             <span className="badge insufficient_data">Not Configured</span>
             <span className="sync-text">{sheetStatus.error}</span>
           </>
+        ) : invalidCount > 0 ? (
+          <>
+            <span className="badge blocked">
+              {invalidCount} Skipped (Invalid Rows)
+            </span>
+            <div>
+              <div className="sync-text">
+                <strong>
+                  {invalidCount} row{invalidCount === 1 ? "" : "s"} in Google Sheet skipped
+                </strong>{" "}
+                &mdash; fill required <strong>Website</strong> &amp; <strong>Company ID</strong> (e.g. <code>CMP-101</code>) in those rows so they appear as New.
+              </div>
+              {invalidPreview.length > 0 ? (
+                <div className="tab-chips" style={{ marginTop: "0.35rem" }}>
+                  {invalidPreview.map((inv) => (
+                    <span className="tab-chip" key={`inv-${inv.row_number}`}>
+                      Row {inv.row_number}: {inv.error}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </>
         ) : (
           <>
             <span className="badge synced">In Sync</span>
             <span className="sync-text">
               Google Sheet matches Postgres ({sheetStatus?.unchanged_count ?? 0} unchanged
-              {metaCount > 0 ? `, ${metaCount} notes-only edit` : ""}
-              {invalidCount > 0 ? `, ${invalidCount} invalid row` : ""}).
+              {metaCount > 0 ? `, ${metaCount} notes-only edit` : ""}).
               {sheetStatus?.checked_at ? ` Checked: ${sheetStatus.checked_at}` : ""}
             </span>
           </>
         )}
 
-        {invalidPreview.length > 0 ? (
+        {pendingCount > 0 && invalidPreview.length > 0 ? (
           <div className="small-muted" style={{ marginTop: "0.25rem", color: "#b45309" }}>
-            Invalid Sheet row: row {invalidPreview[0].row_number} ({invalidPreview[0].error})
+            Skipped row: row {invalidPreview[0].row_number} ({invalidPreview[0].error})
           </div>
         ) : null}
       </div>
