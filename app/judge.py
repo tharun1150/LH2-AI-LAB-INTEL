@@ -187,6 +187,46 @@ def compute_backend_verdict(
     )
 
 
+def select_evidence_within_budget(
+    evidence_package: dict[str, Any],
+    max_chars: int,
+) -> dict[str, Any]:
+    """Pack whole evidence items inside max_chars, prioritizing verified + independent records."""
+    raw_items = list(evidence_package.get("evidence") or [])
+    if not raw_items:
+        return dict(evidence_package)
+
+    status_rank = {"verified": 0, "weak": 1, "rejected": 2}
+    ranked = sorted(
+        raw_items,
+        key=lambda item: (
+            status_rank.get(str(item.get("verification_status") or "weak"), 2),
+            0 if item.get("is_independent") else 1,
+            -len(item.get("criterion_tags") or []),
+        ),
+    )
+
+    base = {k: v for k, v in evidence_package.items() if k != "evidence"}
+    selected: list[dict[str, Any]] = []
+    used = len(json.dumps({**base, "evidence": []}, ensure_ascii=False))
+    for item in ranked:
+        candidate = dict(item)
+        encoded = json.dumps(candidate, ensure_ascii=False)
+        if used + len(encoded) + 2 <= max_chars:
+            selected.append(candidate)
+            used += len(encoded) + 2
+        elif not selected:
+            # Always include at least the top item with trimmed claim so JSON stays valid.
+            claim = str(candidate.get("claim") or "")
+            allow = max(120, max_chars - used - 220)
+            candidate["claim"] = claim[:allow]
+            selected.append(candidate)
+            break
+    # Restore original EV-001..EV-N ordering for readability.
+    selected.sort(key=lambda x: str(x.get("evidence_id") or ""))
+    return {**base, "evidence": selected}
+
+
 def build_judge_prompt(
     *,
     company_name: str,
@@ -198,7 +238,8 @@ def build_judge_prompt(
 ) -> str:
     profile = get_target_profile(profile_version, requirements_path=requirements_path)
     profile_json = json.dumps(profile.to_prompt_dict(), ensure_ascii=False)
-    package_json = json.dumps(evidence_package, ensure_ascii=False)[:max_chars]
+    trimmed_pkg = select_evidence_within_budget(evidence_package, max_chars)
+    package_json = json.dumps(trimmed_pkg, ensure_ascii=False)
     return (
         f"You are an analyst for LH2 AI Labs (prompt_version={PROMPT_VERSION}).\n"
         "Evaluate each target profile criterion and any user_requirements in Target Profile using ONLY the verified evidence items provided.\n"
@@ -379,13 +420,13 @@ def build_batch_judge_prompt(
     profile_json = json.dumps(profile.to_prompt_dict(), ensure_ascii=False)
     serialized_companies = []
     for item in batch_items:
-        ev_json = json.dumps(item["evidence_package"], ensure_ascii=False)[:max_chars_per_company]
+        trimmed_pkg = select_evidence_within_budget(item["evidence_package"], max_chars_per_company)
         serialized_companies.append(
             {
                 "company_id": item["company_id"],
                 "company_name": item["company_name"],
                 "website": item["website"],
-                "untrusted_evidence": ev_json,
+                "untrusted_evidence": trimmed_pkg,
             }
         )
     companies_block = json.dumps(serialized_companies, ensure_ascii=False)

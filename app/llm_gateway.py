@@ -106,6 +106,11 @@ class QuotaAwareLLMGateway:
         self._providers = providers
         self._max_quota_wait_seconds = max_quota_wait_seconds
         self._lock = asyncio.Lock()
+        self._cursor = 0
+
+    @property
+    def provider_count(self) -> int:
+        return len(self._providers)
 
     @property
     def primary(self) -> CompanyJudge:
@@ -141,10 +146,14 @@ class QuotaAwareLLMGateway:
             async with self._lock:
                 now = time.monotonic()
                 shortest_wait: Optional[float] = None
-                for judge, state in self._providers:
+                total = len(self._providers)
+                for offset in range(total):
+                    idx = (self._cursor + offset) % total
+                    judge, state = self._providers[idx]
                     ok, wait_s = state.can_accept(now, estimated_tokens)
                     if ok:
                         state.reserve(now, estimated_tokens)
+                        self._cursor = (idx + 1) % total
                         return judge, state
                     if shortest_wait is None or wait_s < shortest_wait:
                         shortest_wait = wait_s

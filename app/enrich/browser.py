@@ -7,6 +7,14 @@ from urllib.parse import urljoin, urlsplit
 from app.enrich.collector_runtime import domain_of_url
 
 _DEEP_LINK_TOKENS = ("/products", "/product", "/solutions", "/enterprise", "/platform", "/about")
+_BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
+
+
+async def _abort_heavy_assets(route: Any) -> None:
+    if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
+        await route.abort()
+    else:
+        await route.continue_()
 
 
 @dataclass(frozen=True)
@@ -109,6 +117,7 @@ class SharedBrowserPool:
                 context = await browser.new_context()
                 try:
                     page = await context.new_page()
+                    await page.route("**/*", _abort_heavy_assets)
                     await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
                     title = (await page.title() or "").strip()
                     body_text = await page.inner_text("body")

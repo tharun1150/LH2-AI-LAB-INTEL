@@ -402,3 +402,45 @@ async def test_optimized_batch_retries_only_missing_company_and_bulk_syncs_sheet
         assert (await session.execute(select(func.count(Verdict.id)))).scalar_one() == 3
         assert (await session.execute(select(func.count(SheetSyncLog.id)).where(SheetSyncLog.status == "synced"))).scalar_one() == 3
         assert (await session.execute(select(func.count(IntelligenceJob.id)).where(IntelligenceJob.status == "completed"))).scalar_one() == 3
+
+
+def test_smart_evidence_trimming_prioritizes_verified_independent_items() -> None:
+    from app.judge import select_evidence_within_budget
+
+    pkg = {
+        "browser_verified": True,
+        "evidence": [
+            {"evidence_id": "EV-001", "verification_status": "weak", "is_independent": False, "criterion_tags": [], "claim": "w" * 400},
+            {"evidence_id": "EV-002", "verification_status": "verified", "is_independent": False, "criterion_tags": ["a"], "claim": "official claim"},
+            {"evidence_id": "EV-003", "verification_status": "verified", "is_independent": True, "criterion_tags": ["a", "b"], "claim": "independent verified claim"},
+        ],
+    }
+    trimmed = select_evidence_within_budget(pkg, max_chars=450)
+    ids = [i["evidence_id"] for i in trimmed["evidence"]]
+    assert "EV-003" in ids
+    assert "EV-001" not in ids
+
+
+@pytest.mark.asyncio
+async def test_five_distinct_providers_gateway_and_round_robin() -> None:
+    from app.pipeline import build_default_llm_gateway, has_any_llm_key
+
+    s = Settings(
+        _env_file=None,
+        gemini_api_key="g-key",
+        groq_api_key="q-key",
+        cerebras_api_key="c-key",
+        openrouter_api_key="o-key",
+        fallback_llm_api_key="f-key",
+        fallback_llm_base_url="https://api.example.com/v1",
+        fallback_llm_model="custom-model",
+    )
+    assert has_any_llm_key(s) is True
+    gw = build_default_llm_gateway(s)
+    assert gw.provider_count == 5
+    keys = list(gw.snapshot().keys())
+    assert any(k.startswith("gemini:") for k in keys)
+    assert any(k.startswith("groq:") for k in keys)
+    assert any(k.startswith("cerebras:") for k in keys)
+    assert any(k.startswith("openrouter:") for k in keys)
+    assert any(k.startswith("fallback:") for k in keys)

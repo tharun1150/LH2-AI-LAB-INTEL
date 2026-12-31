@@ -166,49 +166,126 @@ class JobExecutionOutcome:
     verdict_id: Optional[uuid.UUID] = None
 
 
-def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
-    """Build RPM/TPM-aware gateway with primary Gemini and optional free-tier fallback."""
-    primary = GeminiJudge(
-        api_key=settings.gemini_api_key,
-        model=settings.gemini_model,
-        timeout_seconds=settings.gemini_api_timeout_seconds,
-        max_evidence_chars=settings.intelligence_max_evidence_chars,
-        requirements_path=settings.company_requirements_path,
-    )
-    providers: list[tuple[CompanyJudge, ProviderQuotaState]] = [
-        (
-            primary,
-            ProviderQuotaState(
-                name=primary.provider_name,
-                model=primary.provider_model,
-                rpm_limit=settings.gemini_rpm_limit,
-                tpm_limit=settings.gemini_tpm_limit,
-                daily_limit=settings.intelligence_max_llm_calls_per_day,
+def has_any_llm_key(settings: Settings) -> bool:
+    return any(
+        [
+            bool(settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here"),
+            bool(settings.groq_api_key),
+            bool(settings.cerebras_api_key),
+            bool(settings.openrouter_api_key),
+            bool(
+                settings.fallback_llm_api_key
+                and settings.fallback_llm_base_url
+                and settings.fallback_llm_model
             ),
-        )
-    ]
-    if (
-        settings.fallback_llm_api_key
-        and settings.fallback_llm_base_url
-        and settings.fallback_llm_model
-    ):
-        fb = OpenAICompatibleJudge(
-            provider_name=settings.fallback_llm_provider_name,
-            api_key=settings.fallback_llm_api_key,
-            base_url=settings.fallback_llm_base_url,
-            model=settings.fallback_llm_model,
+        ]
+    )
+
+
+def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
+    """Build RPM/TPM-aware gateway across up to 5 distinct free-tier providers (1 key each)."""
+    providers: list[tuple[CompanyJudge, ProviderQuotaState]] = []
+
+    if settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here":
+        primary = GeminiJudge(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
             timeout_seconds=settings.gemini_api_timeout_seconds,
             max_evidence_chars=settings.intelligence_max_evidence_chars,
             requirements_path=settings.company_requirements_path,
         )
         providers.append(
             (
-                fb,
+                primary,
                 ProviderQuotaState(
-                    name=fb.provider_name,
-                    model=fb.provider_model,
-                    rpm_limit=settings.fallback_llm_rpm_limit,
-                    tpm_limit=settings.fallback_llm_tpm_limit,
+                    name=primary.provider_name,
+                    model=primary.provider_model,
+                    rpm_limit=settings.gemini_rpm_limit,
+                    tpm_limit=settings.gemini_tpm_limit,
+                    daily_limit=settings.intelligence_max_llm_calls_per_day,
+                ),
+            )
+        )
+
+    optional_openai_providers = [
+        (
+            "groq",
+            settings.groq_api_key,
+            settings.groq_base_url,
+            settings.groq_model,
+            settings.groq_rpm_limit,
+            settings.groq_tpm_limit,
+            settings.groq_daily_limit,
+        ),
+        (
+            "cerebras",
+            settings.cerebras_api_key,
+            settings.cerebras_base_url,
+            settings.cerebras_model,
+            settings.cerebras_rpm_limit,
+            settings.cerebras_tpm_limit,
+            settings.cerebras_daily_limit,
+        ),
+        (
+            "openrouter",
+            settings.openrouter_api_key,
+            settings.openrouter_base_url,
+            settings.openrouter_model,
+            settings.openrouter_rpm_limit,
+            settings.openrouter_tpm_limit,
+            settings.openrouter_daily_limit,
+        ),
+        (
+            settings.fallback_llm_provider_name,
+            settings.fallback_llm_api_key,
+            settings.fallback_llm_base_url,
+            settings.fallback_llm_model,
+            settings.fallback_llm_rpm_limit,
+            settings.fallback_llm_tpm_limit,
+            settings.fallback_llm_daily_limit,
+        ),
+    ]
+    for name, api_key, base_url, model, rpm, tpm, daily in optional_openai_providers:
+        if api_key and base_url and model:
+            adapter = OpenAICompatibleJudge(
+                provider_name=name,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                timeout_seconds=settings.gemini_api_timeout_seconds,
+                max_evidence_chars=settings.intelligence_max_evidence_chars,
+                requirements_path=settings.company_requirements_path,
+            )
+            providers.append(
+                (
+                    adapter,
+                    ProviderQuotaState(
+                        name=name,
+                        model=model,
+                        rpm_limit=rpm,
+                        tpm_limit=tpm,
+                        daily_limit=daily,
+                    ),
+                )
+            )
+
+    if not providers:
+        # Keep placeholder Gemini judge so callers get clean PermanentLLMError if misconfigured.
+        fallback_gemini = GeminiJudge(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            timeout_seconds=settings.gemini_api_timeout_seconds,
+            max_evidence_chars=settings.intelligence_max_evidence_chars,
+            requirements_path=settings.company_requirements_path,
+        )
+        providers.append(
+            (
+                fallback_gemini,
+                ProviderQuotaState(
+                    name=fallback_gemini.provider_name,
+                    model=fallback_gemini.provider_model,
+                    rpm_limit=settings.gemini_rpm_limit,
+                    tpm_limit=settings.gemini_tpm_limit,
                     daily_limit=settings.intelligence_max_llm_calls_per_day,
                 ),
             )
@@ -1264,12 +1341,9 @@ class IntelligenceWorker:
         *,
         max_seconds: Optional[float] = None,
     ) -> list[JobExecutionOutcome]:
-        """Parallel collection + shared Chromium pool + compact LLM batching + bulk Sheet sync."""
+        """Run safe checkpoint waves (default 25 jobs/wave) sharing one browser pool & cache."""
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
-        claimed = await self._claim_batch_jobs(max_jobs)
-        if not claimed:
-            return []
-
+        wave_size = max(1, min(self._settings.intelligence_wave_size, max_jobs))
         cache = DomainCache(ttl_seconds=float(self._settings.intelligence_domain_cache_ttl_seconds))
         domain_limiter = PerDomainLimiter(max_per_domain=self._settings.intelligence_per_domain_concurrency)
         adaptive_limiter = AdaptiveConcurrencyController(
@@ -1277,6 +1351,54 @@ class IntelligenceWorker:
             initial_limit=min(8, self._settings.intelligence_http_max_concurrency),
             max_limit=self._settings.intelligence_http_max_concurrency,
         )
+        use_default_fetcher = self._evidence_fetcher is default_signal_collector
+        all_outcomes: list[JobExecutionOutcome] = []
+        remaining = max_jobs
+
+        async def _execute_waves(browser_pool: Optional[SharedBrowserPool]) -> None:
+            nonlocal remaining
+            while remaining > 0:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                wave_outcomes = await self._run_optimized_wave(
+                    min(remaining, wave_size),
+                    cache=cache,
+                    domain_limiter=domain_limiter,
+                    adaptive_limiter=adaptive_limiter,
+                    browser_pool=browser_pool,
+                    deadline=deadline,
+                )
+                if not wave_outcomes:
+                    break
+                all_outcomes.extend(wave_outcomes)
+                remaining -= len(wave_outcomes)
+                if any(o.status in {"rate_limited", "skipped_budget"} for o in wave_outcomes):
+                    break
+
+        if use_default_fetcher:
+            async with SharedBrowserPool(
+                max_concurrent_pages=self._settings.intelligence_browser_max_pages
+            ) as pool:
+                await _execute_waves(pool)
+        else:
+            await _execute_waves(None)
+        return all_outcomes
+
+    async def _run_optimized_wave(
+        self,
+        max_jobs: int,
+        *,
+        cache: DomainCache,
+        domain_limiter: PerDomainLimiter,
+        adaptive_limiter: AdaptiveConcurrencyController,
+        browser_pool: Optional[SharedBrowserPool],
+        deadline: Optional[float] = None,
+    ) -> list[JobExecutionOutcome]:
+        """Parallel collection + compact LLM batching + Neon commit + bulk Sheet sync for one wave."""
+        claimed = await self._claim_batch_jobs(max_jobs)
+        if not claimed:
+            return []
+
         collect_sem = asyncio.Semaphore(self._settings.intelligence_http_max_concurrency)
         outcomes: list[JobExecutionOutcome] = []
         eligible: list[dict[str, Any]] = []
@@ -1509,19 +1631,10 @@ class IntelligenceWorker:
             }
             return ctx
 
-        if use_default_fetcher:
-            async with SharedBrowserPool(
-                max_concurrent_pages=self._settings.intelligence_browser_max_pages
-            ) as pool:
-                prepared = await asyncio.gather(
-                    *(_prepare_one(jid, gen, pool) for jid, gen in claimed),
-                    return_exceptions=False,
-                )
-        else:
-            prepared = await asyncio.gather(
-                *(_prepare_one(jid, gen, None) for jid, gen in claimed),
-                return_exceptions=False,
-            )
+        prepared = await asyncio.gather(
+            *(_prepare_one(jid, gen, browser_pool if use_default_fetcher else None) for jid, gen in claimed),
+            return_exceptions=False,
+        )
 
         for ctx in prepared:
             if ctx is None:
@@ -1876,8 +1989,8 @@ class IntelligenceWorker:
 async def _main(once: bool, max_jobs: Optional[int], max_seconds: float) -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
-    if not settings.gemini_api_key:
-        logger.warning("GEMINI_API_KEY is not configured; skipping intelligence worker execution")
+    if not has_any_llm_key(settings):
+        logger.warning("No LLM API key configured; skipping intelligence worker execution")
         return
     worker = IntelligenceWorker(get_session_factory(), settings=settings)
     if once:

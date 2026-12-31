@@ -24,7 +24,7 @@ from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
 from app.modules.ingestion.workers.outbox_worker import OutboxWorker
 from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
-from app.pipeline import IntelligenceWorker
+from app.pipeline import IntelligenceWorker, has_any_llm_key
 
 router = APIRouter(prefix="/api/v1", tags=["intelligence"])
 
@@ -501,8 +501,8 @@ async def trigger_pipeline_run(
     research_skipped_reason: Optional[str] = None
 
     if body.run_research:
-        if not settings.gemini_api_key:
-            research_skipped_reason = "GEMINI_API_KEY is not configured"
+        if not has_any_llm_key(settings):
+            research_skipped_reason = "No LLM API key configured (GEMINI_API_KEY / GROQ_API_KEY / CEREBRAS_API_KEY / OPENROUTER_API_KEY / FALLBACK_LLM_API_KEY)"
         else:
             intel_worker = IntelligenceWorker(session_factory, settings=settings)
             sheet_retries_synced = await intel_worker.retry_failed_sheet_syncs()

@@ -77,16 +77,41 @@ class Settings(BaseSettings):
     intelligence_browser_max_pages: int = Field(default=3, ge=1, le=16)
     intelligence_domain_cache_ttl_seconds: int = Field(default=21600, ge=0)
     intelligence_llm_batch_size: int = Field(default=5, ge=1, le=15)
+    intelligence_wave_size: int = Field(default=25, ge=1, le=100)
+    intelligence_llm_max_concurrency: int = Field(default=3, ge=1, le=10)
     gemini_rpm_limit: int = Field(default=10, ge=1)
     gemini_tpm_limit: int = Field(default=200000, ge=1000)
 
-    # Optional OpenAI-compatible free-tier fallback LLM (e.g. Groq / Cerebras / OpenRouter)
+    # Distinct free-tier LLM fallback providers (1 key per provider; never rotate duplicate accounts)
+    groq_api_key: Optional[str] = None
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = "llama-3.3-70b-versatile"
+    groq_rpm_limit: int = Field(default=20, ge=1)
+    groq_tpm_limit: int = Field(default=100000, ge=1000)
+    groq_daily_limit: int = Field(default=1000, ge=1)
+
+    cerebras_api_key: Optional[str] = None
+    cerebras_base_url: str = "https://api.cerebras.ai/v1"
+    cerebras_model: str = "llama-3.3-70b"
+    cerebras_rpm_limit: int = Field(default=20, ge=1)
+    cerebras_tpm_limit: int = Field(default=100000, ge=1000)
+    cerebras_daily_limit: int = Field(default=1000, ge=1)
+
+    openrouter_api_key: Optional[str] = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free"
+    openrouter_rpm_limit: int = Field(default=15, ge=1)
+    openrouter_tpm_limit: int = Field(default=100000, ge=1000)
+    openrouter_daily_limit: int = Field(default=200, ge=1)
+
+    # Optional 5th generic OpenAI-compatible provider (e.g. Mistral / Together / Fireworks)
     fallback_llm_api_key: Optional[str] = None
     fallback_llm_base_url: Optional[str] = None
     fallback_llm_model: Optional[str] = None
     fallback_llm_provider_name: str = "fallback"
     fallback_llm_rpm_limit: int = Field(default=20, ge=1)
     fallback_llm_tpm_limit: int = Field(default=100000, ge=1000)
+    fallback_llm_daily_limit: int = Field(default=500, ge=1)
 
 
 @lru_cache(maxsize=1)

@@ -18,6 +18,12 @@ jobs:
       GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
       GOOGLE_DRIVE_WEBHOOK_URL: ${{ secrets.GOOGLE_DRIVE_WEBHOOK_URL }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      FALLBACK_LLM_API_KEY: ${{ secrets.FALLBACK_LLM_API_KEY }}
+      FALLBACK_LLM_BASE_URL: ${{ secrets.FALLBACK_LLM_BASE_URL }}
+      FALLBACK_LLM_MODEL: ${{ secrets.FALLBACK_LLM_MODEL }}
 
     steps:
       - name: Checkout repository
@@ -33,7 +39,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Install Chromium for Playwright
-        if: env.GEMINI_API_KEY != ''
+        if: env.GEMINI_API_KEY != '' || env.GROQ_API_KEY != '' || env.CEREBRAS_API_KEY != '' || env.OPENROUTER_API_KEY != '' || env.FALLBACK_LLM_API_KEY != ''
         run: playwright install --with-deps chromium
 
       - name: 1. Safety scan, channel renewal & staging retention
@@ -46,6 +52,6 @@ jobs:
         run: python -m app.modules.ingestion.workers.outbox_worker --once --batch-size 50 --max-batches 50
 
       - name: 4. Drain Company Intelligence Agent & Sheet sync retries
-        if: env.GEMINI_API_KEY != ''
+        if: env.GEMINI_API_KEY != '' || env.GROQ_API_KEY != '' || env.CEREBRAS_API_KEY != '' || env.OPENROUTER_API_KEY != '' || env.FALLBACK_LLM_API_KEY != ''
         run: python -m app.pipeline --once --max-jobs 50 --max-seconds 600
 
