@@ -1,0 +1,62 @@
+from functools import lru_cache
+from typing import Optional
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_name: str = "LH2 AI Lab Intel"
+    environment: str = "development"
+    port: int = 8000
+    log_level: str = "INFO"
+
+    # PostgreSQL / Neon
+    database_url: Optional[str] = None
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=10, ge=0)
+    db_echo: bool = False
+
+    # Google Cloud / Sheets / Drive
+    google_service_account_json: Optional[str] = None
+    google_sheet_id: Optional[str] = None
+    google_sheets_worksheet: str = "Sheet1"
+    google_sheets_range: str = "A:E"
+    google_sheets_api_timeout_seconds: int = Field(default=30, ge=1)
+    google_sheets_max_retries: int = Field(default=3, ge=0)
+    google_drive_webhook_url: Optional[str] = None
+
+    # API Security
+    admin_api_key: Optional[str] = None
+
+    # Ingestion / Reconciliation tuning
+    ingestion_debounce_seconds: int = Field(default=10, ge=0)
+    ingestion_max_debounce_seconds: int = Field(default=60, ge=0)
+    ingestion_safety_scan_interval_seconds: int = Field(default=1800, ge=10)
+    ingestion_worker_poll_interval_seconds: float = Field(default=2.0, gt=0)
+    ingestion_outbox_poll_interval_seconds: float = Field(default=2.0, gt=0)
+    ingestion_lease_seconds: int = Field(default=300, ge=10)
+    ingestion_max_attempts: int = Field(default=5, ge=1)
+    ingestion_backoff_base_seconds: int = Field(default=5, ge=1)
+    ingestion_backoff_max_seconds: int = Field(default=300, ge=1)
+    ingestion_max_revision_retries: int = Field(default=3, ge=1)
+    ingestion_missing_confirmation_threshold: int = Field(default=2, ge=1)
+    ingestion_allow_empty_snapshot_deletions: bool = False
+    ingestion_channel_renew_before_seconds: int = Field(default=3600, ge=60)
+    ingestion_channel_ttl_seconds: int = Field(default=604800, ge=300)
+    ingestion_staging_retention_days: int = Field(default=14, ge=1)
+
+    # Upcoming steps (unused by ingestion core)
+    gemini_api_key: Optional[str] = None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

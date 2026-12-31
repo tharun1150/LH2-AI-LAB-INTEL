@@ -1,52 +1,57 @@
 # LH2 AI Lab Intel
 
-Step 1 skeleton service with FastAPI (`GET /health`), Playwright-matched Dockerfile, and CI test workflow.
+FastAPI service and hybrid Google Sheets ingestion/reconciliation engine backed by PostgreSQL (Neon), SQLAlchemy 2 async, Alembic, Google Drive push notifications, a PostgreSQL durable queue, and a transactional outbox.
 
-## Local Run
+## Local Setup
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --reload
+cp .env.example .env  # fill in DATABASE_URL and Google vars (never commit .env)
 ```
 
-Check health:
+## Database Migrations (Alembic)
+
+Creates all 14 ingestion, reconciliation, audit, and outbox tables (including partial unique indexes, CHECK constraints, and foreign keys):
 
 ```bash
-curl http://127.0.0.1:8000/health
-# {"status":"ok"}
+alembic upgrade head
 ```
+
+## Run API, Workers, and Scheduler
+
+```bash
+# API server (health, readiness, metrics, Drive webhook, admin triggers)
+uvicorn app.main:app --reload
+
+# Independent worker processes (add --once for single-shot/cron runs)
+python -m app.modules.ingestion.workers.reconciliation_worker
+python -m app.modules.ingestion.workers.outbox_worker
+python -m scheduler.periodic_scheduler
+```
+
+### Key Endpoints
+- `GET /health` — liveness probe (no DB required)
+- `GET /health/ready` — readiness probe (checks `SELECT 1` on PostgreSQL)
+- `GET /metrics` — in-process ingestion counters
+- `POST /api/v1/ingestion/notifications/google-drive` — Google Drive push webhook (channel token verified in constant time)
+- `POST /api/v1/ingestion/sources` — register a Google Sheet source (`X-Admin-API-Key` required)
+- `POST /api/v1/ingestion/sources/{source_id}/reconcile` — enqueue manual reconciliation (`X-Admin-API-Key` required)
+- `GET /api/v1/ingestion/sources/{source_id}/runs` — recent run summaries (`X-Admin-API-Key` required)
 
 ## Tests
 
 ```bash
+# Unit + API tests (no database required)
 pytest -v
+
+# Full suite including real PostgreSQL integration + Alembic roundtrip tests
+TEST_DATABASE_URL=postgresql://lh2:lh2@localhost:5432/lh2_test pytest -v
 ```
+
+CI (`.github/workflows/ci.yml`) spins up PostgreSQL 16 and runs the full suite automatically on every push and PR to `main`.
 
 ## Docker
 
 `Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble`, matching `playwright==1.66.1` in `requirements.txt`. Always update both together.
-
-```bash
-docker build -t lh2-ai-lab-intel .
-docker run --rm -p 8000:8000 lh2-ai-lab-intel
-curl http://127.0.0.1:8000/health
-```
-
-## Render Deployment & Step 1 Accounts
-
-1. **GitHub:** Push `main` to `https://github.com/tharun1150/LH2-AI-LAB-INTEL`.
-2. **Render Web Service:**
-   - Connect the public `LH2-AI-LAB-INTEL` repo.
-   - Environment / Language: **Docker** (uses `./Dockerfile`).
-   - Health Check Path: `/health`.
-   - Deploy and confirm `https://<your-service>.onrender.com/health` returns `{"status":"ok"}` (HTTP 200).
-3. **Accounts to create:**
-   - **Neon** (Postgres) — save `DATABASE_URL` in Render Environment Variables / local `.env`.
-   - **Gemini** (Google AI Studio) — save `GEMINI_API_KEY`.
-   - **Google Cloud** (enable Google Sheets API + create a service account) — store the JSON key contents in `GOOGLE_SERVICE_ACCOUNT_JSON` as a Render Environment Variable / local `.env` (never commit key files; `*.json` is gitignored).
-
-## Step 1 Done When
-
-- The public Render `/health` URL returns HTTP 200 with `{"status":"ok"}`.

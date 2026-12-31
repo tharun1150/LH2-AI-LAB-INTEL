@@ -1,0 +1,162 @@
+import argparse
+import asyncio
+import os
+import signal
+import socket
+import uuid
+from datetime import timedelta
+from typing import Optional
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging, get_logger
+from app.database.base import utc_now
+from app.database.session import dispose_engine, get_session_factory
+from app.models.intelligence_job import IntelligenceJob
+from app.models.outbox_event import OutboxEvent
+
+logger = get_logger(__name__)
+
+# Only research-relevant outbox events create downstream intelligence jobs.
+EVENT_TO_JOB_TYPE: dict[str, str] = {
+    "COMPANY_CREATED": "initial_research",
+    "COMPANY_DATA_CHANGED": "refresh",
+    "COMPANY_REACTIVATED": "re_evaluation",
+}
+
+
+class OutboxWorker:
+    """Claims pending outbox events and dispatches idempotent intelligence jobs."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        worker_id: Optional[str] = None,
+        settings: Optional[Settings] = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._settings = settings or get_settings()
+        self._worker_id = worker_id or f"outbox-{socket.gethostname()}-{os.getpid()}"
+
+    async def dispatch_batch(self, *, batch_size: int = 50) -> int:
+        now = utc_now()
+        lease_expiry = now + timedelta(seconds=self._settings.ingestion_lease_seconds)
+
+        async with self._session_factory() as session:
+            async with session.begin():
+                stmt = (
+                    select(OutboxEvent)
+                    .where(
+                        or_(
+                            and_(
+                                OutboxEvent.status == "pending",
+                                OutboxEvent.available_at <= now,
+                            ),
+                            and_(
+                                OutboxEvent.status == "processing",
+                                OutboxEvent.lease_expires_at.is_not(None),
+                                OutboxEvent.lease_expires_at <= now,
+                            ),
+                        )
+                    )
+                    .order_by(OutboxEvent.available_at.asc())
+                    .limit(batch_size)
+                    .with_for_update(skip_locked=True)
+                )
+                events = list((await session.execute(stmt)).scalars().all())
+                if not events:
+                    return 0
+
+                for event in events:
+                    event.status = "processing"
+                    event.locked_by = self._worker_id
+                    event.lease_expires_at = lease_expiry
+                    event.attempt_count += 1
+                    try:
+                        async with session.begin_nested():
+                            job_type = EVENT_TO_JOB_TYPE.get(event.event_type)
+                            if job_type is not None:
+                                job_key = f"job:{event.idempotency_key}"
+                                await session.execute(
+                                    pg_insert(IntelligenceJob)
+                                    .values(
+                                        id=uuid.uuid4(),
+                                        company_id=event.aggregate_id,
+                                        source_record_id=event.source_record_id,
+                                        outbox_event_id=event.id,
+                                        job_type=job_type,
+                                        idempotency_key=job_key,
+                                        status="pending",
+                                        priority=10 if job_type == "initial_research" else 5,
+                                        attempt_count=0,
+                                        available_at=now,
+                                        created_at=now,
+                                    )
+                                    .on_conflict_do_nothing(
+                                        index_elements=[IntelligenceJob.idempotency_key]
+                                    )
+                                )
+                        event.status = "published"
+                        event.published_at = utc_now()
+                        event.locked_by = None
+                        event.lease_expires_at = None
+                        event.last_error = None
+                    except Exception as exc:
+                        event.last_error = str(exc)[:4000]
+                        event.locked_by = None
+                        event.lease_expires_at = None
+                        if event.attempt_count < self._settings.ingestion_max_attempts:
+                            delay = min(
+                                self._settings.ingestion_backoff_max_seconds,
+                                self._settings.ingestion_backoff_base_seconds
+                                * (2 ** max(0, event.attempt_count - 1)),
+                            )
+                            event.status = "pending"
+                            event.available_at = utc_now() + timedelta(seconds=delay)
+                        else:
+                            event.status = "failed"
+
+        logger.info("Outbox batch processed", extra={"count": len(events), "worker_id": self._worker_id})
+        return len(events)
+
+    async def run_forever(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            processed = await self.dispatch_batch()
+            if processed == 0:
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(),
+                        timeout=self._settings.ingestion_outbox_poll_interval_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    continue
+
+
+async def _main(once: bool) -> None:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    worker = OutboxWorker(get_session_factory(), settings=settings)
+    if once:
+        await worker.dispatch_batch()
+        await dispose_engine()
+        return
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+    try:
+        await worker.run_forever(stop_event)
+    finally:
+        await dispose_engine()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run the transactional outbox dispatcher")
+    parser.add_argument("--once", action="store_true", help="Dispatch one batch and exit")
+    args = parser.parse_args()
+    asyncio.run(_main(args.once))
