@@ -4,6 +4,11 @@ import ConnectSheetModal from "./components/ConnectSheetModal.jsx";
 import EtaPieChart from "./components/EtaPieChart.jsx";
 import Last30MinPieChart from "./components/Last30MinPieChart.jsx";
 import SheetSyncBanner from "./components/SheetSyncBanner.jsx";
+import {
+  copyTextToClipboard,
+  formatCompanyReport,
+  formatRowsAsTsv
+} from "./utils/clipboard.js";
 
 const ADMIN_KEY_STORAGE = "lh2_admin_api_key";
 
@@ -28,14 +33,21 @@ function safeUrl(raw) {
   }
 }
 
+function readStoredAdminKey() {
+  try {
+    return (
+      window.localStorage.getItem(ADMIN_KEY_STORAGE) ||
+      window.sessionStorage.getItem(ADMIN_KEY_STORAGE) ||
+      ""
+    );
+  } catch {
+    return "";
+  }
+}
+
 export default function App() {
-  const [adminKey, setAdminKey] = useState(() => {
-    try {
-      return window.sessionStorage.getItem(ADMIN_KEY_STORAGE) || "";
-    } catch {
-      return "";
-    }
-  });
+  const [adminKey, setAdminKey] = useState(readStoredAdminKey);
+  const [authRequired, setAuthRequired] = useState(false);
   const [showKeyPrompt, setShowKeyPrompt] = useState(false);
   const [keyDraft, setKeyDraft] = useState(adminKey);
 
@@ -50,16 +62,30 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [runningPipeline, setRunningPipeline] = useState(false);
   const [banner, setBanner] = useState({ text: "", error: false });
+  const [copiedTag, setCopiedTag] = useState("");
   const [selectedCompany, setSelectedCompany] = useState(null);
   const [companyDetail, setCompanyDetail] = useState(null);
   const [showConnectModal, setShowConnectModal] = useState(false);
   const [sourcesList, setSourcesList] = useState([]);
   const [serviceAccountEmail, setServiceAccountEmail] = useState(null);
   const adminKeyInputRef = useRef(null);
-  const pendingActionRef = useRef(false);
+  const pendingActionRef = useRef(null);
+  const copyTimerRef = useRef(null);
+
+  const triggerCopy = useCallback(async (tag, text, label = "copied") => {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      setBanner({ text: `Could not copy ${label} automatically; select the text and press Ctrl/Cmd+C.`, error: true });
+      return;
+    }
+    setCopiedTag(tag);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedTag(""), 2000);
+  }, []);
 
   const clearStoredAdminKey = useCallback((reasonText = "") => {
     try {
+      window.localStorage.removeItem(ADMIN_KEY_STORAGE);
       window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
     } catch {
       // Ignore private-browsing storage restrictions
@@ -71,13 +97,13 @@ export default function App() {
     }
   }, []);
 
+  const authHeaders = useCallback((overrideKey = null) => {
+    const candidate = (overrideKey ?? adminKey).trim();
+    return candidate ? { "X-Admin-API-Key": candidate } : {};
+  }, [adminKey]);
+
   const fetchLive = useCallback(
     async ({ recordTick = false } = {}) => {
-      if (!adminKey.trim()) {
-        setShowKeyPrompt(true);
-        setLoading(false);
-        return;
-      }
       const params = new URLSearchParams();
       if (fitFilter) params.set("fit", fitFilter);
       if (searchText.trim()) params.set("search", searchText.trim());
@@ -85,12 +111,16 @@ export default function App() {
 
       try {
         const res = await fetch(`/api/v1/dashboard/live?${params.toString()}`, {
-          headers: { "X-Admin-API-Key": adminKey.trim() }
+          headers: authHeaders()
         });
         if (res.status === 401 || res.status === 403) {
-          clearStoredAdminKey(
-            "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
-          );
+          setAuthRequired(true);
+          setShowKeyPrompt(true);
+          if (adminKey.trim()) {
+            clearStoredAdminKey(
+              "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env or Render env vars to unlock."
+            );
+          }
           return;
         }
         if (!res.ok) {
@@ -98,6 +128,7 @@ export default function App() {
           throw new Error(errBody.detail || `HTTP ${res.status}`);
         }
         const data = await res.json();
+        setAuthRequired(false);
         setLive(data);
         setBanner((prev) => (prev.error ? { text: "", error: false } : prev));
 
@@ -127,21 +158,24 @@ export default function App() {
         setLoading(false);
       }
     },
-    [adminKey, clearStoredAdminKey, fitFilter, searchText]
+    [adminKey, authHeaders, clearStoredAdminKey, fitFilter, searchText]
   );
 
   const fetchSheetStatus = useCallback(async (force = false) => {
-    if (!adminKey.trim()) return;
+    if (authRequired && !adminKey.trim()) return;
     setCheckingSheet(true);
     try {
       const qs = force ? "?force=true" : "";
       const res = await fetch(`/api/v1/dashboard/sheet-status${qs}`, {
-        headers: { "X-Admin-API-Key": adminKey.trim() }
+        headers: authHeaders()
       });
       if (res.status === 401 || res.status === 403) {
-        clearStoredAdminKey(
-          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
-        );
+        setAuthRequired(true);
+        if (adminKey.trim()) {
+          clearStoredAdminKey(
+            "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env or Render env vars to unlock."
+          );
+        }
         return;
       }
       if (!res.ok) return;
@@ -152,17 +186,12 @@ export default function App() {
     } finally {
       setCheckingSheet(false);
     }
-  }, [adminKey, clearStoredAdminKey]);
+  }, [adminKey, authHeaders, authRequired, clearStoredAdminKey]);
 
   useEffect(() => {
-    if (!adminKey.trim()) {
-      setShowKeyPrompt(true);
-      setLoading(false);
-      return;
-    }
     fetchLive({ recordTick: true });
     fetchSheetStatus(false);
-  }, [adminKey, fetchLive, fetchSheetStatus]);
+  }, [fetchLive, fetchSheetStatus]);
 
   // 30-second countdown tick + faster 5s background refresh while queue is actively running
   const isQueueActive = Boolean(
@@ -172,7 +201,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!autoRefresh || !adminKey.trim()) return undefined;
+    if (!autoRefresh || (authRequired && !adminKey.trim())) return undefined;
     const secondTimer = setInterval(() => {
       setTickCountdown((prev) => {
         if (prev <= 1) {
@@ -184,15 +213,15 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(secondTimer);
-  }, [adminKey, autoRefresh, fetchLive, fetchSheetStatus]);
+  }, [adminKey, authRequired, autoRefresh, fetchLive, fetchSheetStatus]);
 
   useEffect(() => {
-    if (!autoRefresh || !isQueueActive || !adminKey.trim()) return undefined;
+    if (!autoRefresh || !isQueueActive || (authRequired && !adminKey.trim())) return undefined;
     const fastTimer = setInterval(() => {
       fetchLive({ recordTick: false });
     }, 5000);
     return () => clearInterval(fastTimer);
-  }, [adminKey, autoRefresh, isQueueActive, fetchLive]);
+  }, [adminKey, authRequired, autoRefresh, isQueueActive, fetchLive]);
 
   async function submitPipelineQueue(keyToUse) {
     setRunningPipeline(true);
@@ -209,7 +238,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (res.status === 401 || res.status === 403) {
         clearStoredAdminKey(
-          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env or Render env vars to unlock."
         );
         return;
       }
@@ -227,16 +256,58 @@ export default function App() {
     }
   }
 
+  function promptForAdminAction(action, hintText) {
+    pendingActionRef.current = action;
+    setShowKeyPrompt(true);
+    setBanner({ text: hintText, error: false });
+    setTimeout(() => adminKeyInputRef.current?.focus(), 50);
+  }
+
   function handleRunClick() {
     const key = adminKey.trim();
     if (!key) {
-      pendingActionRef.current = true;
-      setShowKeyPrompt(true);
-      setTimeout(() => adminKeyInputRef.current?.focus(), 50);
+      promptForAdminAction(
+        "run",
+        "Public dashboard view is read-only. Enter ADMIN_API_KEY to queue sync runs."
+      );
       return;
     }
     submitPipelineQueue(key);
   }
+
+  const fetchSources = useCallback(async (overrideKey = null) => {
+    const headers = authHeaders(overrideKey);
+    if (!headers["X-Admin-API-Key"]) return;
+    try {
+      const res = await fetch("/api/v1/sources", { headers });
+      if (res.status === 401 || res.status === 403) {
+        clearStoredAdminKey(
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env or Render env vars to unlock."
+        );
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      setSourcesList(data.items || []);
+      if (data.service_account_email) {
+        setServiceAccountEmail(data.service_account_email);
+      }
+    } catch {
+      // Non-fatal source list refresh error
+    }
+  }, [authHeaders, clearStoredAdminKey]);
+
+  const handleOpenConnectModal = useCallback(() => {
+    if (!adminKey.trim()) {
+      promptForAdminAction(
+        "connect",
+        "Public dashboard view is read-only. Enter ADMIN_API_KEY to connect or switch Google Sheets."
+      );
+      return;
+    }
+    setShowConnectModal(true);
+    fetchSources();
+  }, [adminKey, fetchSources]);
 
   function handleSaveKey(e) {
     e.preventDefault();
@@ -246,32 +317,37 @@ export default function App() {
       return;
     }
     try {
-      window.sessionStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
+      window.localStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
+      window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
     } catch {
       // Ignore private-browsing storage restrictions
     }
     setAdminKey(trimmed);
     setShowKeyPrompt(false);
-    if (pendingActionRef.current) {
-      pendingActionRef.current = false;
+    setBanner((prev) => (prev.error ? { text: "", error: false } : prev));
+
+    const pending = pendingActionRef.current;
+    pendingActionRef.current = null;
+    if (pending === "run") {
       submitPipelineQueue(trimmed);
+    } else if (pending === "connect") {
+      setShowConnectModal(true);
+      fetchSources(trimmed);
     }
   }
 
   async function handleOpenJson() {
-    const key = adminKey.trim();
-    if (!key) {
-      setShowKeyPrompt(true);
-      setTimeout(() => adminKeyInputRef.current?.focus(), 50);
+    if (authRequired && !adminKey.trim()) {
+      promptForAdminAction("json", "Enter ADMIN_API_KEY to view live JSON.");
       return;
     }
     try {
       const res = await fetch("/api/v1/dashboard/live?limit=1000", {
-        headers: { "X-Admin-API-Key": key }
+        headers: authHeaders()
       });
       if (res.status === 401 || res.status === 403) {
         clearStoredAdminKey(
-          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
+          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env or Render env vars to unlock."
         );
         return;
       }
@@ -291,15 +367,18 @@ export default function App() {
   async function openCompanyDetail(row) {
     setSelectedCompany(row);
     setCompanyDetail(null);
-    if (!row.source_record_id || !adminKey.trim()) return;
+    if (!row.source_record_id || (authRequired && !adminKey.trim())) return;
     try {
       const res = await fetch(`/api/v1/companies/${encodeURIComponent(row.source_record_id)}`, {
-        headers: { "X-Admin-API-Key": adminKey.trim() }
+        headers: authHeaders()
       });
       if (res.status === 401 || res.status === 403) {
-        clearStoredAdminKey(
-          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
-        );
+        setAuthRequired(true);
+        if (adminKey.trim()) {
+          clearStoredAdminKey(
+            "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env or Render env vars to unlock."
+          );
+        }
         return;
       }
       if (res.ok) {
@@ -310,39 +389,6 @@ export default function App() {
       // Keep summary open even if detail fetch fails transiently
     }
   }
-
-  const fetchSources = useCallback(async () => {
-    if (!adminKey.trim()) return;
-    try {
-      const res = await fetch("/api/v1/sources", {
-        headers: { "X-Admin-API-Key": adminKey.trim() }
-      });
-      if (res.status === 401 || res.status === 403) {
-        clearStoredAdminKey(
-          "Invalid ADMIN_API_KEY. Paste the ADMIN_API_KEY value from your .env file to unlock."
-        );
-        return;
-      }
-      if (!res.ok) return;
-      const data = await res.json();
-      setSourcesList(data.items || []);
-      if (data.service_account_email) {
-        setServiceAccountEmail(data.service_account_email);
-      }
-    } catch {
-      // Non-fatal source list refresh error
-    }
-  }, [adminKey, clearStoredAdminKey]);
-
-  const handleOpenConnectModal = useCallback(() => {
-    if (!adminKey.trim()) {
-      setShowKeyPrompt(true);
-      setTimeout(() => adminKeyInputRef.current?.focus(), 50);
-      return;
-    }
-    setShowConnectModal(true);
-    fetchSources();
-  }, [adminKey, fetchSources]);
 
   const handleSheetConnected = useCallback(
     async (result) => {
@@ -414,9 +460,9 @@ export default function App() {
             type="button"
             className="btn-ghost-sm"
             onClick={() => setShowKeyPrompt((v) => !v)}
-            title="Set or update the admin key used for dashboard reads and queue actions"
+            title="Set or update ADMIN_API_KEY for queueing runs and switching sheets"
           >
-            {adminKey ? "Key Ready" : "Admin Key"}
+            {adminKey ? "Admin Ready" : live?.public_read ? "Public View · Unlock" : "Admin Key"}
           </button>
         </div>
       </header>
@@ -425,20 +471,22 @@ export default function App() {
         <section className="card key-popover">
           <form className="controls-bar" onSubmit={handleSaveKey}>
             <span className="small-muted" style={{ fontWeight: 600 }}>
-              Unlock dashboard &mdash; enter <code>ADMIN_API_KEY</code> from your <code>.env</code> file (hidden after save, kept for this tab):
+              {live?.public_read
+                ? "Public view is unlocked. Enter ADMIN_API_KEY only for sync actions or switching sheets (remembered in this browser):"
+                : "Enter ADMIN_API_KEY from your .env or Render environment variables (remembered in this browser):"}
             </span>
             <input
               ref={adminKeyInputRef}
               className="input-control"
               type="password"
               autoComplete="current-password"
-              placeholder="Paste ADMIN_API_KEY from .env..."
+              placeholder="Paste ADMIN_API_KEY..."
               value={keyDraft}
               onChange={(e) => setKeyDraft(e.target.value)}
               style={{ minWidth: "240px" }}
             />
             <button type="submit" className="btn btn-start-mint">
-              {adminKey ? "Update Key" : "Unlock Dashboard"}
+              {adminKey ? "Update Key" : "Save Admin Key"}
             </button>
             {adminKey ? (
               <button
@@ -456,7 +504,7 @@ export default function App() {
               type="button"
               className="btn"
               onClick={() => {
-                pendingActionRef.current = false;
+                pendingActionRef.current = null;
                 setShowKeyPrompt(false);
               }}
             >
@@ -469,9 +517,18 @@ export default function App() {
       <section className="sheet-banner">
         <div className="sheet-meta">
           {sheet?.sheet_url ? (
-            <a className="sheet-btn" href={sheet.sheet_url} target="_blank" rel="noreferrer">
-              Open Live Google Sheet ({sheet.worksheet_name || "Sheet1"})
-            </a>
+            <>
+              <a className="sheet-btn" href={sheet.sheet_url} target="_blank" rel="noreferrer">
+                Open Live Google Sheet ({sheet.worksheet_name || "Sheet1"})
+              </a>
+              <button
+                type="button"
+                className="btn btn-copy"
+                onClick={() => triggerCopy("sheet-url", sheet.sheet_url, "Google Sheet link")}
+              >
+                {copiedTag === "sheet-url" ? "Copied Link ✓" : "Copy Sheet Link"}
+              </button>
+            </>
           ) : (
             <span className="tab-chip">Google Sheet Not Configured</span>
           )}
@@ -581,6 +638,28 @@ export default function App() {
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              className="btn btn-copy"
+              disabled={visibleItems.length === 0}
+              onClick={() =>
+                triggerCopy("table-tsv", formatRowsAsTsv(visibleItems), "visible table rows")
+              }
+              title="Copy visible rows as tab-separated values for Excel or Google Sheets"
+            >
+              {copiedTag === "table-tsv" ? "Copied Table ✓" : `Copy Table (${visibleItems.length})`}
+            </button>
+            <button
+              type="button"
+              className="btn btn-copy"
+              disabled={visibleItems.length === 0}
+              onClick={() =>
+                triggerCopy("table-json", JSON.stringify(visibleItems, null, 2), "visible JSON")
+              }
+              title="Copy visible company verdicts as JSON"
+            >
+              {copiedTag === "table-json" ? "Copied JSON ✓" : "Copy JSON"}
+            </button>
           </div>
         </div>
 
@@ -627,10 +706,10 @@ export default function App() {
                     Loading live Google Sheet telemetry...
                   </td>
                 </tr>
-              ) : !adminKey.trim() ? (
+              ) : authRequired && !adminKey.trim() ? (
                 <tr>
                   <td colSpan="12" className="small-muted" style={{ padding: "1.5rem" }}>
-                    Dashboard is locked. Paste <code>ADMIN_API_KEY</code> from your <code>.env</code> file above to load Google Sheet &amp; Postgres telemetry.
+                    Dashboard is locked on this server (<code>DASHBOARD_PUBLIC_READ=false</code>). Paste <code>ADMIN_API_KEY</code> above to load telemetry.
                   </td>
                 </tr>
               ) : visibleItems.length === 0 ? (
@@ -642,8 +721,16 @@ export default function App() {
               ) : (
                 visibleItems.map((row) => {
                   const siteHref = safeUrl(row.website);
+                  const rowTag = `row:${row.source_record_id || row.source_row_id}`;
                   return (
-                    <tr key={row.source_record_id || row.source_row_id} onClick={() => openCompanyDetail(row)}>
+                    <tr
+                      key={row.source_record_id || row.source_row_id}
+                      onClick={() => {
+                        const selected = window.getSelection?.()?.toString().trim();
+                        if (selected) return;
+                        openCompanyDetail(row);
+                      }}
+                    >
                       <td className="td-sheet num-tabular">{row.row_order}</td>
                       <td className="td-sheet">
                         <strong>{row.source_row_id}</strong>
@@ -701,10 +788,22 @@ export default function App() {
                           {row.evaluated_at || row.last_processed_at || "—"}
                         </div>
                       </td>
-                      <td className="td-output">
-                        <span className={`badge ${row.sheet_sync_status}`}>
-                          {row.sheet_sync_status}
-                        </span>
+                      <td className="td-output" onClick={(e) => e.stopPropagation()}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", flexWrap: "wrap" }}>
+                          <span className={`badge ${row.sheet_sync_status}`}>
+                            {row.sheet_sync_status}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-copy-xs"
+                            onClick={() =>
+                              triggerCopy(rowTag, formatCompanyReport(row), row.company_name || "row")
+                            }
+                            title="Copy verdict & reasoning summary for this company"
+                          >
+                            {copiedTag === rowTag ? "Copied ✓" : "Copy"}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -729,14 +828,42 @@ export default function App() {
       {selectedCompany ? (
         <div className="modal-backdrop" onClick={() => setSelectedCompany(null)}>
           <aside className="drawer" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.75rem", marginBottom: "1rem" }}>
               <div>
                 <h2 className="card-title" style={{ margin: 0 }}>
                   {selectedCompany.company_name} ({selectedCompany.source_row_id})
                 </h2>
                 <div className="small-muted">{selectedCompany.website}</div>
               </div>
-              <button type="button" className="btn" onClick={() => setSelectedCompany(null)}>Close</button>
+              <div className="controls-bar">
+                <button
+                  type="button"
+                  className="btn btn-copy"
+                  onClick={() =>
+                    triggerCopy(
+                      "drawer-report",
+                      formatCompanyReport(selectedCompany, companyDetail),
+                      "company report"
+                    )
+                  }
+                >
+                  {copiedTag === "drawer-report" ? "Copied Report ✓" : "Copy Report"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-copy"
+                  onClick={() =>
+                    triggerCopy(
+                      "drawer-json",
+                      JSON.stringify(companyDetail || selectedCompany, null, 2),
+                      "company JSON"
+                    )
+                  }
+                >
+                  {copiedTag === "drawer-json" ? "Copied JSON ✓" : "Copy JSON"}
+                </button>
+                <button type="button" className="btn" onClick={() => setSelectedCompany(null)}>Close</button>
+              </div>
             </div>
 
             <div className="drawer-section">
@@ -786,9 +913,20 @@ export default function App() {
               <strong>Evidence Claims ({companyDetail?.evidence?.length ?? 0})</strong>
               {companyDetail?.evidence?.map((ev) => (
                 <div key={ev.id} style={{ borderTop: "1px solid #e2e8f0", paddingTop: "0.5rem", marginTop: "0.5rem" }}>
-                  <div>
-                    <span className={`badge ${ev.collection_method}`}>{ev.collection_method}</span>{" "}
-                    <span className="small-muted">{ev.source_domain || ev.publisher_name}</span>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <div>
+                      <span className={`badge ${ev.collection_method}`}>{ev.collection_method}</span>{" "}
+                      <span className="small-muted">{ev.source_domain || ev.publisher_name}</span>
+                    </div>
+                    {ev.source_url ? (
+                      <button
+                        type="button"
+                        className="btn-copy-xs"
+                        onClick={() => triggerCopy(`ev:${ev.id}`, ev.source_url, "evidence URL")}
+                      >
+                        {copiedTag === `ev:${ev.id}` ? "Copied ✓" : "Copy URL"}
+                      </button>
+                    ) : null}
                   </div>
                   <div style={{ marginTop: "0.25rem" }}>{ev.normalized_claim}</div>
                   {safeUrl(ev.source_url) ? (

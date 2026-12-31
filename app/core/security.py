@@ -37,3 +37,12 @@ def require_admin_api_key(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin API key",
         )
+
+
+def require_dashboard_read_access(
+    x_admin_api_key: Optional[str] = Header(default=None, alias="X-Admin-API-Key"),
+) -> None:
+    """Allow unauthenticated read-only dashboard access only when DASHBOARD_PUBLIC_READ=true."""
+    if get_settings().dashboard_public_read:
+        return
+    require_admin_api_key(x_admin_api_key=x_admin_api_key)

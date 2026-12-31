@@ -73,13 +73,14 @@ Three tracked `signal_tasks` run per company `ResearchRun`:
 
 ## Deployment Processes & On-Demand API
 All processes share this single codebase and connect to Neon Postgres:
-- **Docker / Render Web Service (`Dockerfile`):** Runs `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` with `ENABLE_EMBEDDED_WORKERS=true` so Google Drive webhooks and UI **Sync & Start** requests wake an in-process background worker cycle right away (no 30-minute wait for the next cron), in addition to periodic channel renewal every 30 min. Set `ENABLE_EMBEDDED_WORKERS=false` in Docker Compose where dedicated worker containers run.
-  - `GET /`: React dashboard UI (browsers, `Cache-Control: no-store`) or JSON service index (API clients) — includes live Sheet sync detector, `+ Connect / Switch Sheet` modal, 30s rolling window & change bar graph, ETA pie chart, last-30m completion pie chart, instant fit verdict filtering, and evidence drawer
+- **Docker / Render Web Service (`Dockerfile`):** Runs `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` with `ENABLE_EMBEDDED_WORKERS=true` (so Google Drive webhooks and UI **Sync & Start** requests wake an in-process background worker cycle right away) and `DASHBOARD_PUBLIC_READ=true` (so the live React dashboard view and copyable tables/reports open without an Admin Key while mutating actions remain admin-protected; defaults to `false` in code/Compose).
+  - `GET /`: React dashboard UI (browsers, `Cache-Control: no-store`) or JSON service index (API clients) — includes live Sheet sync detector, `+ Connect / Switch Sheet` modal, 30s rolling window & change bar graph, ETA pie chart, last-30m completion pie chart, instant fit verdict filtering, evidence drawer, and one-click Copy (Sheet link, visible TSV table, JSON, company report, evidence URLs)
   - `GET /health`, `GET /health/ready`, `GET /metrics`: liveness, DB readiness, and metrics
-  - Protected routes (`X-Admin-API-Key`):
+  - Read-only telemetry routes (public when `DASHBOARD_PUBLIC_READ=true`, or `X-Admin-API-Key` when `false`):
     - `GET /api/v1/dashboard/live`, `GET /api/v1/dashboard/sheet-status`: live Sheet link, New/Changed/Unchanged stats, invalid row alerts, ETA in minutes, and side-by-side Sheet + verdict rows
-    - `GET /api/v1/sources`, `POST /api/v1/sources/connect`: list connected Google Sheets or validate & switch to a new Google Sheet URL/ID cleanly
     - `GET /api/v1/companies`, `GET /api/v1/companies/{source_record_id}`, `GET /api/v1/verdicts`: query persisted verdicts, reasoning, follow-up questions, signal tasks, and evidence on demand
+  - Admin-protected mutation & source management routes (`X-Admin-API-Key` always required):
+    - `GET /api/v1/sources`, `POST /api/v1/sources/connect`: list connected Google Sheets or validate & switch to a new Google Sheet URL/ID cleanly
     - `POST /api/v1/pipeline/run`: trigger end-to-end ingestion, outbox dispatch, research, LLM judgment, and **4-tab Sheets write-back** (`Sheet1` in-row columns, `Results`, `Evidence`, and `Pipeline Runs`) on demand
 - **Scheduled Pipeline (GitHub Actions `.github/workflows/pipeline.yml`, every 30 min):**
   1. `python -m scheduler.periodic_scheduler --once` (safety scan + Drive channel renewal + staging retention)

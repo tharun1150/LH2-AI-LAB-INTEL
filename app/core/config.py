@@ -35,6 +35,7 @@ class Settings(BaseSettings):
 
     # API Security
     admin_api_key: Optional[str] = None
+    dashboard_public_read: bool = False
 
     # Single-container auto-execution (enabled in Render Docker image; disabled in Compose/tests)
     enable_embedded_workers: bool = False

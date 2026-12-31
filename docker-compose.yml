@@ -3,6 +3,7 @@ x-app-env: &app-env
   LOCAL_LLM_BASE_URL: ${DOCKER_LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
   LOCAL_LLM_ENABLED: "${LOCAL_LLM_ENABLED:-false}"
   ENABLE_EMBEDDED_WORKERS: "${ENABLE_EMBEDDED_WORKERS:-false}"
+  DASHBOARD_PUBLIC_READ: "${DASHBOARD_PUBLIC_READ:-false}"
   PYTHONUNBUFFERED: "1"
 
 x-app-base: &app-base

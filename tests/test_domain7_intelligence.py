@@ -1219,3 +1219,83 @@ async def test_connect_and_switch_google_sheet_source_isolates_dashboard(
             assert live_alpha.json()["items"][0]["company_name"] == "Alpha Seed"
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_dashboard_public_read_with_postgres(db_factory, monkeypatch) -> None:
+    public_settings = Settings(
+        _env_file=None,
+        database_url=TEST_DATABASE_URL,
+        admin_api_key="public-test-admin-key",
+        dashboard_public_read=True,
+        google_sheet_id="1PublicSheet_1234567890",
+        ingestion_debounce_seconds=0,
+    )
+    rows = [
+        ["Company ID", "Company", "Website", "Description", "Notes"],
+        ["P-001", "Public AI Labs", "publicai.example", "Enterprise AI", "Public test row"],
+    ]
+    async with db_factory() as session:
+        async with session.begin():
+            src = DataSource(
+                name="Public Sheet",
+                provider="google_sheets",
+                spreadsheet_id="1PublicSheet_1234567890",
+                worksheet_name="Sheet1",
+                range_config={"range": "A:E"},
+                status="active",
+            )
+            session.add(src)
+            await session.flush()
+            await RunRepository().enqueue_request(
+                session, source_id=src.id, trigger_type="manual"
+            )
+
+    await ReconciliationWorker(
+        db_factory,
+        worker_id="public-reconcile",
+        snapshot_reader=_FakeSnapshotReader(rows, revision="3|t3|"),
+        settings=public_settings,
+    ).drain()
+
+    class _StubPublicProbe(SheetProbeService):
+        async def check_sheet(self, session_factory, settings, *, force=False, **kwargs):
+            return {"probe_status": "in_sync", "unchanged_count": 1, "new_count": 0, "modified_count": 0}
+
+    monkeypatch.setattr("app.core.security.get_settings", lambda: public_settings)
+    app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
+    app.dependency_overrides[get_runtime_settings] = lambda: public_settings
+    app.dependency_overrides[get_probe_service] = lambda: _StubPublicProbe()
+    app.dependency_overrides[get_connect_snapshot_reader] = lambda: _FakeSnapshotReader(
+        rows, revision="3|t3|"
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as api:
+            # Public GET endpoints succeed without X-Admin-API-Key
+            live = await api.get("/api/v1/dashboard/live")
+            assert live.status_code == 200
+            live_json = live.json()
+            assert live_json["public_read"] is True
+            assert live_json["progress"]["total_companies"] == 1
+            rec_id = live_json["items"][0]["source_record_id"]
+
+            assert (await api.get("/api/v1/dashboard/sheet-status")).status_code == 200
+            assert (await api.get("/api/v1/companies")).status_code == 200
+            assert (await api.get(f"/api/v1/companies/{rec_id}")).status_code == 200
+            assert (await api.get("/api/v1/verdicts")).status_code == 200
+
+            # Admin/write endpoints stay strictly locked without X-Admin-API-Key
+            assert (await api.post("/api/v1/pipeline/run", json={})).status_code == 401
+            assert (await api.get("/api/v1/sources")).status_code == 401
+            assert (
+                await api.post(
+                    "/api/v1/sources/connect",
+                    json={"sheet_url_or_id": "1PublicSheet_1234567890"},
+                )
+            ).status_code == 401
+    finally:
+        app.dependency_overrides.clear()

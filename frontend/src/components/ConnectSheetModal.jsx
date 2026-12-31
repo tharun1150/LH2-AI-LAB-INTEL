@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { copyTextToClipboard } from "../utils/clipboard.js";
 
 export default function ConnectSheetModal({
   open,
@@ -31,12 +32,9 @@ export default function ConnectSheetModal({
 
   async function handleCopyEmail() {
     if (!serviceAccountEmail) return;
-    try {
-      await navigator.clipboard.writeText(serviceAccountEmail);
+    if (await copyTextToClipboard(serviceAccountEmail)) {
       setCopiedEmail(true);
       setTimeout(() => setCopiedEmail(false), 2500);
-    } catch {
-      // Clipboard API unavailable in restricted contexts; ignore silently
     }
   }
 

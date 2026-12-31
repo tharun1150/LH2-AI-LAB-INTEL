@@ -64,3 +64,31 @@ def test_intelligence_query_returns_503_without_database_url(monkeypatch) -> Non
     assert client.get("/api/v1/verdicts", headers=headers).status_code == 503
     assert client.get("/api/v1/dashboard/live", headers=headers).status_code == 503
     assert client.get("/api/v1/dashboard/sheet-status", headers=headers).status_code == 503
+
+
+def test_dashboard_public_read_opens_get_and_keeps_writes_locked(monkeypatch) -> None:
+    assert Settings(_env_file=None).dashboard_public_read is False
+
+    public_cfg = Settings(
+        _env_file=None,
+        database_url=None,
+        admin_api_key="test-key",
+        dashboard_public_read=True,
+    )
+    monkeypatch.setattr("app.api.intelligence_routes.get_settings", lambda: public_cfg)
+    monkeypatch.setattr("app.core.security.get_settings", lambda: public_cfg)
+
+    # Read-only endpoints pass auth cleanly (503 only because DATABASE_URL is unset here)
+    assert client.get("/api/v1/dashboard/live").status_code == 503
+    assert client.get("/api/v1/dashboard/sheet-status").status_code == 503
+    assert client.get("/api/v1/companies").status_code == 503
+    assert client.get("/api/v1/verdicts").status_code == 503
+
+    # Mutating / admin source endpoints MUST remain 401 without X-Admin-API-Key
+    assert client.post("/api/v1/pipeline/run", json={}).status_code == 401
+    assert client.get("/api/v1/sources").status_code == 401
+    assert (
+        client.post("/api/v1/sources/connect", json={"sheet_url_or_id": "1AlphaSheet_1234567890"})
+        .status_code
+        == 401
+    )

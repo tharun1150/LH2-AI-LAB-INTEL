@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.embedded_worker import embedded_worker_controller
-from app.core.security import require_admin_api_key
+from app.core.security import require_admin_api_key, require_dashboard_read_access
 from app.database.base import utc_now
 from app.database.session import get_session_factory
 from app.integrations.google_sheets.client import (
@@ -197,7 +197,7 @@ def _latest_verdict_rows(latest_runs):
     )
 
 
-@router.get("/companies", dependencies=[Depends(require_admin_api_key)])
+@router.get("/companies", dependencies=[Depends(require_dashboard_read_access)])
 async def list_companies(
     fit: Optional[
         Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data", "pending"]
@@ -284,7 +284,7 @@ async def list_companies(
     return {"count": total, "items": items}
 
 
-@router.get("/companies/{source_record_id}", dependencies=[Depends(require_admin_api_key)])
+@router.get("/companies/{source_record_id}", dependencies=[Depends(require_dashboard_read_access)])
 async def get_company_detail(
     source_record_id: uuid.UUID,
     session: AsyncSession = Depends(get_api_db_session),
@@ -436,7 +436,7 @@ async def get_company_detail(
     }
 
 
-@router.get("/verdicts", dependencies=[Depends(require_admin_api_key)])
+@router.get("/verdicts", dependencies=[Depends(require_dashboard_read_access)])
 async def list_verdicts(
     fit: Optional[
         Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
@@ -871,7 +871,7 @@ async def _load_window_metrics(
     return window_30s, window_30m
 
 
-@router.get("/dashboard/live", dependencies=[Depends(require_admin_api_key)])
+@router.get("/dashboard/live", dependencies=[Depends(require_dashboard_read_access)])
 async def get_live_dashboard(
     fit: Optional[
         Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data", "pending"]
@@ -1249,6 +1249,7 @@ async def get_live_dashboard(
     )
 
     return {
+        "public_read": settings.dashboard_public_read,
         "generated_at": format_sheet_timestamp(now, tz_name),
         "sheet": {
             "source_id": str(primary_source.id) if primary_source else None,
@@ -1342,7 +1343,7 @@ async def get_live_dashboard(
     }
 
 
-@router.get("/dashboard/sheet-status", dependencies=[Depends(require_admin_api_key)])
+@router.get("/dashboard/sheet-status", dependencies=[Depends(require_dashboard_read_access)])
 async def get_sheet_change_status(
     force: bool = Query(default=False),
     session_factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),

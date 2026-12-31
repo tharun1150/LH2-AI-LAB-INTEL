@@ -712,6 +712,36 @@ body {
   cursor: pointer;
 }
 
+.side-table tbody td,
+.drawer {
+  user-select: text;
+}
+
+.btn-copy {
+  background: var(--pastel-lavender-bg);
+  border-color: var(--pastel-lavender-border);
+  color: var(--pastel-lavender-text);
+}
+
+.btn-copy:hover:not(:disabled) {
+  background: #ede9fe;
+}
+
+.btn-copy-xs {
+  padding: 0.16rem 0.48rem;
+  border-radius: 999px;
+  border: 1px solid var(--pastel-lavender-border);
+  background: var(--pastel-lavender-bg);
+  color: var(--pastel-lavender-text);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-copy-xs:hover {
+  background: #ede9fe;
+}
+
 .col-narrow { max-width: 150px; }
 .col-med { max-width: 240px; }
 .col-wide { min-width: 240px; max-width: 340px; }
