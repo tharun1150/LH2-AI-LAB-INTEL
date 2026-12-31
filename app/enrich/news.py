@@ -57,6 +57,9 @@ async def _fetch_article_excerpt(
         resp = await client.get(url)
         if resp.status_code >= 400:
             return url, ""
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if content_type and "html" not in content_type and "xml" not in content_type:
+            return url, ""
         final_url = str(resp.url)
         _, canonical, excerpt = parse_html_with_bs4(
             resp.text, base_url=final_url, max_chars=max_chars

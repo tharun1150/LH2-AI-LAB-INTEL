@@ -45,10 +45,15 @@ class HttpCollectionResult:
 
 
 def parse_html_with_bs4(html: str, *, base_url: str, max_chars: int = 4000) -> tuple[str, str, str]:
-    """Extract page title, canonical URL, and clean visible text using BeautifulSoup."""
+    """Extract page title, canonical URL, and clean main text using BeautifulSoup."""
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "svg"]):
+    for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "aside"]):
         tag.decompose()
+    # Drop boilerplate headers only when <main> exists so thin pages keep titles/hero text.
+    if soup.find("main") is not None:
+        for hdr in soup.find_all("header"):
+            if hdr.find_parent("main") is None:
+                hdr.decompose()
 
     title = ""
     if soup.title and soup.title.string:
@@ -59,7 +64,7 @@ def parse_html_with_bs4(html: str, *, base_url: str, max_chars: int = 4000) -> t
     if canon_tag and canon_tag.get("href"):
         canonical = urljoin(base_url, str(canon_tag["href"]).strip())
 
-    body = soup.body or soup
+    body = soup.find("main") or soup.body or soup
     text = re.sub(r"\s+", " ", body.get_text(" ", strip=True)).strip()
     return title[:500], canonical, text[:max_chars]
 
@@ -132,6 +137,9 @@ async def collect_official_website_http(
                         errors.append(f"{candidate}:HTTP429")
                         continue
                     if resp.status_code >= 400:
+                        continue
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if content_type and "html" not in content_type and "xml" not in content_type:
                         continue
                     if adaptive_limiter is not None:
                         await adaptive_limiter.record_success()
