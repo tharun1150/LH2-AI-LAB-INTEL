@@ -225,8 +225,6 @@ class SynchronisationService:
                         updated_at=now,
                     )
                 )
-                await session.flush()
-
                 new_values = {
                     "company_name": normalized["company_name"],
                     "website": normalized["website"],
@@ -553,6 +551,9 @@ class SynchronisationService:
                         "processing_status": "applied",
                     }
                 )
+
+        # Insert new companies and source records together before FK-backed bulk inserts.
+        await session.flush()
 
         if sync_items_payload:
             await session.execute(pg_insert(SyncRunItem).values(sync_items_payload))

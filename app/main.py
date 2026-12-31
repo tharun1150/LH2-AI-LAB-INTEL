@@ -59,6 +59,7 @@ def root(request: Request) -> Any:
                 "ready": "/health/ready",
                 "metrics": "/metrics",
                 "dashboard_live": "/api/v1/dashboard/live",
+                "sheet_status": "/api/v1/dashboard/sheet-status",
                 "companies": "/api/v1/companies",
                 "verdicts": "/api/v1/verdicts",
                 "run_pipeline": "/api/v1/pipeline/run",

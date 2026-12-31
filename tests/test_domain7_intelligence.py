@@ -14,7 +14,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api import intelligence_routes
-from app.api.intelligence_routes import get_runtime_session_factory, get_runtime_settings
+from app.api.intelligence_routes import (
+    get_probe_service,
+    get_runtime_session_factory,
+    get_runtime_settings,
+)
+from app.services.sheet_probe import BackgroundPipelineController, SheetProbeService
 from app.core.config import Settings
 from app.core.security import generate_channel_token, hash_channel_token
 from app.core.target_profile import get_target_profile
@@ -162,8 +167,18 @@ def test_origin_independence_freshness_and_conflict_validation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_playwright_never_fakes_httpx_on_failure() -> None:
-    # Unreachable non-routable port: Playwright must report status='failed', never httpx.
+async def test_playwright_never_fakes_httpx_on_failure(monkeypatch) -> None:
+    # Private/loopback IP must be blocked cleanly by SSRF guard, never falling back to HTTPX.
+    blocked = await run_browser_verification("http://127.0.0.1:1/nonexistent", timeout_ms=1000)
+    assert blocked.status == "blocked"
+    assert blocked.collection_method == "playwright"
+    assert blocked.error
+
+    # Bypassing SSRF guard to simulate a dead port: Playwright itself must report status='failed'.
+    async def _allow_target(_url: str) -> bool:
+        return True
+
+    monkeypatch.setattr("app.enrich.browser.is_safe_public_http_url", _allow_target)
     res = await run_browser_verification("http://127.0.0.1:1/nonexistent", timeout_ms=1000)
     assert res.status == "failed"
     assert res.collection_method == "playwright"
@@ -348,10 +363,11 @@ async def db_factory(_migrated_schema):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
-async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> None:
+async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory, monkeypatch) -> None:
     settings = Settings(
         _env_file=None,
         database_url=TEST_DATABASE_URL,
+        admin_api_key="test-domain7-key",
         ingestion_debounce_seconds=0,
     )
 
@@ -570,18 +586,22 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
     assert written_map["Reasoning"] == "Strong evidence across all criteria."
 
     # Query endpoints return the persisted company, separated signals, evidence, and verdict.
+    monkeypatch.setattr("app.core.security.get_settings", lambda: settings)
     app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
     app.dependency_overrides[get_runtime_settings] = lambda: settings
+    headers = {"X-Admin-API-Key": "test-domain7-key"}
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as api:
-            companies_res = await api.get("/api/v1/companies")
+            assert (await api.get("/api/v1/companies")).status_code == 401
+            companies_res = await api.get("/api/v1/companies", headers=headers)
             assert companies_res.status_code == 200
             assert companies_res.json()["count"] == 1
+            record_uuid = companies_res.json()["items"][0]["source_record_id"]
             assert companies_res.json()["items"][0]["latest_verdict"]["fit"] == "fit"
 
-            detail_res = await api.get("/api/v1/companies/LH2-001")
+            detail_res = await api.get(f"/api/v1/companies/{record_uuid}", headers=headers)
             assert detail_res.status_code == 200
             detail = detail_res.json()
             assert len(detail["signal_tasks"]) == 3
@@ -589,12 +609,12 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
             assert detail["verdict"]["follow_up_question"] == "Key enterprise SLA tiers?"
             assert detail["sheet_sync_logs"][0]["status"] == "synced"
 
-            verdicts_res = await api.get("/api/v1/verdicts?fit=fit")
+            verdicts_res = await api.get("/api/v1/verdicts?fit=fit", headers=headers)
             assert verdicts_res.status_code == 200
             assert verdicts_res.json()["count"] == 1
             assert verdicts_res.json()["items"][0]["follow_up_question"] == "Key enterprise SLA tiers?"
 
-            live_res = await api.get("/api/v1/dashboard/live")
+            live_res = await api.get("/api/v1/dashboard/live", headers=headers)
             assert live_res.status_code == 200
             live = live_res.json()
             assert live["sheet"]["sheet_url"].startswith("https://docs.google.com/spreadsheets/d/")
@@ -606,10 +626,11 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
             assert live["fit_breakdown"]["fit"] == 1
             assert live["count"] == 1
             assert live["items"][0]["source_row_id"] == "LH2-001"
+            assert live["items"][0]["source_record_id"] == record_uuid
             assert live["items"][0]["sheet_sync_status"] == "synced"
             assert live["items"][0]["browser_verification"] == "verified"
 
-            missing_res = await api.get("/api/v1/companies/LH2-999")
+            missing_res = await api.get(f"/api/v1/companies/{uuid.uuid4()}", headers=headers)
             assert missing_res.status_code == 404
     finally:
         app.dependency_overrides.clear()
@@ -710,8 +731,6 @@ async def test_on_demand_pipeline_run_endpoint_requires_key_and_executes(db_fact
             return []
 
     monkeypatch.setattr("app.core.security.get_settings", lambda: test_settings)
-    monkeypatch.setattr(intelligence_routes, "ReconciliationWorker", _DummyReconciler)
-    monkeypatch.setattr(intelligence_routes, "IntelligenceWorker", _DummyIntel)
     app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
     app.dependency_overrides[get_runtime_settings] = lambda: test_settings
     try:
@@ -726,13 +745,104 @@ async def test_on_demand_pipeline_run_endpoint_requires_key_and_executes(db_fact
                 headers={"X-Admin-API-Key": "test-secret-admin-key"},
                 json={},
             )
-            assert ok.status_code == 200
+            assert ok.status_code == 202
             payload = ok.json()
+            assert payload["status"] == "accepted"
             assert payload["sources_enqueued"] == 1
-            assert payload["reconciled"][0]["rows_received"] == 2
-            assert payload["reconciled"][0]["rows_new"] == 2
-            assert payload["outbox_dispatched"] == 0
-            assert payload["research_skipped_reason"] is None
+            assert len(payload["reconciliation_request_ids"]) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_sheet_probe_and_background_pipeline_start(db_factory, monkeypatch) -> None:
+    test_settings = Settings(
+        _env_file=None,
+        database_url=TEST_DATABASE_URL,
+        admin_api_key="test-probe-key",
+        google_sheet_id="sheet-probe-123",
+        google_service_account_json='{"type":"service_account"}',
+        ingestion_debounce_seconds=0,
+    )
+    # Seed 1 already-synced company into Postgres.
+    initial_sheet = [
+        ["Company ID", "Company", "Website", "Description", "Notes"],
+        ["CMP-001", "Alpha AI", "alpha.example", "AI Agents", "Seed"],
+    ]
+    async with db_factory() as session:
+        async with session.begin():
+            src = DataSource(
+                name="Probe Sheet",
+                provider="google_sheets",
+                spreadsheet_id="sheet-probe-123",
+                worksheet_name="Sheet1",
+                range_config={"range": "A:E"},
+                status="active",
+            )
+            session.add(src)
+            await session.flush()
+            await RunRepository().enqueue_request(session, source_id=src.id, trigger_type="manual")
+
+    await ReconciliationWorker(
+        db_factory,
+        worker_id="probe-reconcile",
+        snapshot_reader=_FakeSnapshotReader(initial_sheet, revision="10|t10|"),
+        settings=test_settings,
+    ).drain()
+
+    # Probe with new row, modified row, unchanged row, and invalid URL row.
+    updated_sheet = [
+        ["Company ID", "Company", "Website", "Description", "Notes"],
+        ["CMP-001", "Alpha AI", "alpha.example", "AI Agents", "Seed"],
+        ["CMP-002", "Beta AI", "beta.example", "Copilots", "New row"],
+        ["CMP-003", "Bad Row", "not_a_url", "Bad", ""],
+    ]
+    probe = SheetProbeService(cache_ttl_seconds=25.0)
+    result = await probe.check_sheet(
+        db_factory,
+        test_settings,
+        snapshot_reader=_FakeSnapshotReader(updated_sheet, revision="11|t11|"),
+    )
+    assert result["probe_status"] == "checked"
+    assert result["has_changes"] is True
+    assert result["new_count"] == 1
+    assert result["unchanged_count"] == 1
+    assert result["invalid_count"] == 1
+    assert result["pending_sync_count"] == 1
+    assert result["preview_changes"][0]["source_row_id"] == "CMP-002"
+    assert result["preview_changes"][0]["change_type"] == "new"
+
+    # Test API endpoints /dashboard/sheet-status & /pipeline/run enforce auth & track queue state.
+    class _StubProbe(SheetProbeService):
+        async def check_sheet(self, session_factory, settings, *, force=False, **kwargs):
+            return {**result, "cached": not force}
+
+    monkeypatch.setattr("app.core.security.get_settings", lambda: test_settings)
+    stub_probe = _StubProbe()
+    app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
+    app.dependency_overrides[get_runtime_settings] = lambda: test_settings
+    app.dependency_overrides[get_probe_service] = lambda: stub_probe
+    headers = {"X-Admin-API-Key": "test-probe-key"}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as api:
+            assert (await api.get("/api/v1/dashboard/sheet-status")).status_code == 401
+            st_res = await api.get("/api/v1/dashboard/sheet-status?force=true", headers=headers)
+            assert st_res.status_code == 200
+            st_json = st_res.json()
+            assert st_json["new_count"] == 1
+            assert st_json["cached"] is False
+            assert st_json["active_run"]["reconcile_active"] is False
+
+            run_res = await api.post("/api/v1/pipeline/run", headers=headers, json={"enqueue_sources": True})
+            assert run_res.status_code == 202
+            assert run_res.json()["status"] == "accepted"
+
+            st_after = await api.get("/api/v1/dashboard/sheet-status", headers=headers)
+            assert st_after.status_code == 200
+            assert st_after.json()["active_run"]["reconcile_active"] is True
     finally:
         app.dependency_overrides.clear()
 

@@ -4,7 +4,7 @@ from datetime import timezone
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -26,12 +26,15 @@ from app.models.company_intelligence import (
 from app.models.ingestion_run import IngestionRun
 from app.models.intelligence_job import IntelligenceJob
 from app.models.source_company_record import SourceCompanyRecord
+from app.models.reconciliation_request import ReconciliationRequest
 from app.models.spreadsheet_source import DataSource
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
-from app.modules.ingestion.workers.outbox_worker import OutboxWorker
-from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
-from app.pipeline import IntelligenceWorker, has_any_llm_key
+from app.services.sheet_probe import (
+    SheetProbeService,
+    ensure_active_sources,
+    sheet_probe_service,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["intelligence"])
 
@@ -51,6 +54,10 @@ def get_runtime_settings() -> Settings:
     return get_settings()
 
 
+def get_probe_service() -> SheetProbeService:
+    return sheet_probe_service
+
+
 async def get_api_db_session(
     factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),
 ) -> AsyncIterator[AsyncSession]:
@@ -61,10 +68,6 @@ async def get_api_db_session(
 class PipelineRunRequest(BaseModel):
     source_id: Optional[uuid.UUID] = None
     enqueue_sources: bool = True
-    run_research: bool = True
-    max_reconcile: int = Field(default=50, ge=1, le=200)
-    max_jobs: int = Field(default=10, ge=1, le=50)
-    max_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
 
 
 async def _evidence_urls_by_verdict(
@@ -109,7 +112,7 @@ def _serialize_verdict_summary(
     }
 
 
-@router.get("/companies")
+@router.get("/companies", dependencies=[Depends(require_admin_api_key)])
 async def list_companies(
     fit: Optional[
         Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
@@ -198,6 +201,7 @@ async def list_companies(
         items.append(
             {
                 "source_row_id": rec.source_row_id,
+                "source_id": str(rec.source_id),
                 "source_record_id": str(rec.id),
                 "company_id": str(rec.company_id) if rec.company_id else None,
                 "company_name": rec.source_company_name,
@@ -237,24 +241,17 @@ async def list_companies(
     return {"count": len(items), "items": paged}
 
 
-@router.get("/companies/{source_row_id}")
+@router.get("/companies/{source_record_id}", dependencies=[Depends(require_admin_api_key)])
 async def get_company_detail(
-    source_row_id: str,
+    source_record_id: uuid.UUID,
     session: AsyncSession = Depends(get_api_db_session),
 ) -> dict[str, Any]:
     """Retrieve a company's research runs, separated signals, evidence, verdict, and sync logs."""
-    rec = (
-        await session.execute(
-            select(SourceCompanyRecord)
-            .where(SourceCompanyRecord.source_row_id == source_row_id)
-            .order_by(SourceCompanyRecord.updated_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    rec = await session.get(SourceCompanyRecord, source_record_id)
     if rec is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Company '{source_row_id}' not found",
+            detail="Company record not found",
         )
 
     latest_job = (
@@ -360,6 +357,7 @@ async def get_company_detail(
 
     return {
         "source_row_id": rec.source_row_id,
+        "source_id": str(rec.source_id),
         "company_name": rec.source_company_name,
         "website": rec.source_website,
         "notes": rec.source_notes,
@@ -395,7 +393,7 @@ async def get_company_detail(
     }
 
 
-@router.get("/verdicts")
+@router.get("/verdicts", dependencies=[Depends(require_admin_api_key)])
 async def list_verdicts(
     fit: Optional[
         Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
@@ -459,6 +457,7 @@ async def list_verdicts(
 
 @router.post(
     "/pipeline/run",
+    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_admin_api_key)],
 )
 async def trigger_pipeline_run(
@@ -466,9 +465,10 @@ async def trigger_pipeline_run(
     session_factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),
     settings: Settings = Depends(get_runtime_settings),
 ) -> dict[str, Any]:
-    """Run ingestion reconciliation, outbox dispatch, and intelligence jobs on demand."""
-    sources_enqueued = 0
+    """Durably enqueue work and return immediately; background workers drain the queues."""
+    request_ids: list[str] = []
     if body.enqueue_sources:
+        await ensure_active_sources(session_factory, settings)
         source_repo = SourceRepository()
         run_repo = RunRepository()
         async with session_factory() as session:
@@ -484,7 +484,7 @@ async def trigger_pipeline_run(
                 else:
                     target_sources = await source_repo.list_active_sources(session)
                 for src in target_sources:
-                    await run_repo.enqueue_request(
+                    req = await run_repo.enqueue_request(
                         session,
                         source_id=src.id,
                         trigger_type="manual",
@@ -492,60 +492,54 @@ async def trigger_pipeline_run(
                         max_debounce_seconds=settings.ingestion_max_debounce_seconds,
                         priority=20,
                     )
-                    sources_enqueued += 1
-
-    reconciliation_worker = ReconciliationWorker(session_factory, settings=settings)
-    reconcile_outcomes = await reconciliation_worker.drain(
-        max_items=body.max_reconcile,
-        max_seconds=min(60.0, body.max_seconds),
-    )
-
-    outbox_worker = OutboxWorker(session_factory, settings=settings)
-    outbox_dispatched = await outbox_worker.drain(max_batches=20)
-
-    sheet_retries_synced = 0
-    intelligence_outcomes: list[dict[str, Any]] = []
-    research_skipped_reason: Optional[str] = None
-
-    if body.run_research:
-        if not has_any_llm_key(settings):
-            research_skipped_reason = "No LLM API key configured (GEMINI_API_KEY / GROQ_API_KEY / CEREBRAS_API_KEY / OPENROUTER_API_KEY / FALLBACK_LLM_API_KEY)"
-        else:
-            intel_worker = IntelligenceWorker(session_factory, settings=settings)
-            sheet_retries_synced = await intel_worker.retry_failed_sheet_syncs()
-            outcomes = await intel_worker.run_batch(
-                max_jobs=body.max_jobs,
-                max_seconds=body.max_seconds,
-            )
-            intelligence_outcomes = [
-                {
-                    "job_id": str(o.job_id),
-                    "source_row_id": o.source_row_id,
-                    "status": o.status,
-                    "sheet_writeback_status": o.sheet_writeback_status,
-                    "verdict_id": str(o.verdict_id) if o.verdict_id else None,
-                    "error": o.error,
-                }
-                for o in outcomes
-            ]
+                    request_ids.append(str(req.id))
 
     return {
-        "sources_enqueued": sources_enqueued,
-        "reconciled": [
-            {
-                "run_id": str(r.run_id) if r.run_id else None,
-                "status": r.status,
-                "rows_received": r.summary.rows_received if r.summary else 0,
-                "rows_new": r.summary.rows_new if r.summary else 0,
-                "rows_modified": r.summary.rows_modified if r.summary else 0,
-                "error": r.error,
-            }
-            for r in reconcile_outcomes
-        ],
-        "outbox_dispatched": outbox_dispatched,
-        "sheet_retries_synced": sheet_retries_synced,
-        "intelligence_runs": intelligence_outcomes,
-        "research_skipped_reason": research_skipped_reason,
+        "status": "accepted",
+        "sources_enqueued": len(request_ids),
+        "reconciliation_request_ids": request_ids,
+        "message": (
+            "Work is queued for background workers. Follow dashboard progress for row counts and results."
+        ),
+    }
+
+
+async def _load_queue_state(session: AsyncSession) -> dict[str, Any]:
+    active_reconcile = int(
+        (
+            await session.execute(
+                select(func.count(ReconciliationRequest.id)).where(
+                    ReconciliationRequest.status.in_(("pending", "running", "retry"))
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    pending_jobs = int(
+        (
+            await session.execute(
+                select(func.count(IntelligenceJob.id)).where(
+                    IntelligenceJob.status == "pending"
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    running_jobs = int(
+        (
+            await session.execute(
+                select(func.count(IntelligenceJob.id)).where(
+                    IntelligenceJob.status == "running"
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    return {
+        "reconcile_active": active_reconcile > 0,
+        "pending_reconcile_requests": active_reconcile,
+        "pending_jobs": pending_jobs,
+        "running_jobs": running_jobs,
     }
 
 
@@ -568,7 +562,7 @@ def _extract_assessment_lists(assessments: Any) -> tuple[list[str], list[str]]:
     return matching, missing
 
 
-@router.get("/dashboard/live")
+@router.get("/dashboard/live", dependencies=[Depends(require_admin_api_key)])
 async def get_live_dashboard(
     fit: Optional[
         Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
@@ -826,6 +820,8 @@ async def get_live_dashboard(
         all_rows_payload.append(
             {
                 "row_order": idx,
+                "source_record_id": str(rec.id),
+                "source_id": str(rec.source_id),
                 "source_row_id": rec.source_row_id,
                 "company_name": rec.source_company_name,
                 "website": rec.source_website,
@@ -1039,6 +1035,28 @@ async def get_live_dashboard(
             if latest_batch
             else None
         ),
+        "active_run": await _load_queue_state(session),
         "count": len(all_rows_payload),
         "items": paged_items,
+    }
+
+
+@router.get("/dashboard/sheet-status", dependencies=[Depends(require_admin_api_key)])
+async def get_sheet_change_status(
+    force: bool = Query(default=False),
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_runtime_session_factory),
+    settings: Settings = Depends(get_runtime_settings),
+    probe_service: SheetProbeService = Depends(get_probe_service),
+) -> dict[str, Any]:
+    """Lightweight coalesced probe detecting new/modified Google Sheet rows before ingestion."""
+    probe = await probe_service.check_sheet(
+        session_factory,
+        settings,
+        force=force,
+    )
+    async with session_factory() as session:
+        queue_state = await _load_queue_state(session)
+    return {
+        **probe,
+        "active_run": queue_state,
     }

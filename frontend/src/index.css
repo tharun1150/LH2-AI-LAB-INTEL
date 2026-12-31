@@ -643,3 +643,72 @@ body {
   border-color: var(--pastel-rose-border);
   color: var(--pastel-rose-text);
 }
+
+/* Auto Sheet-Change Detector Banner */
+.sync-strip {
+  border-radius: 14px;
+  padding: 0.78rem 1.2rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.sync-clean {
+  background: #f8fcfa;
+  border-color: #d1fae5;
+}
+
+.sync-pending {
+  background: linear-gradient(90deg, #fffbeb 0%, #ecfdf5 100%);
+  border-color: #fcd34d;
+}
+
+.sync-running {
+  background: linear-gradient(90deg, #eff6ff 0%, #f0fdfa 100%);
+  border-color: #93c5fd;
+}
+
+.sync-warn {
+  background: var(--pastel-peach-bg);
+  border-color: var(--pastel-peach-border);
+}
+
+.sync-strip-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.85rem;
+}
+
+.sync-text {
+  font-size: 0.85rem;
+  color: var(--text);
+}
+
+.sync-strip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.btn-start-mint {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+}
+
+.btn-start-mint:hover:not(:disabled) {
+  background: #bbf7d0;
+}
+
+.unlock-card {
+  background: linear-gradient(135deg, #ffffff 0%, #f0f9ff 100%);
+  border-color: #bae6fd;
+  margin-bottom: 1rem;
+}

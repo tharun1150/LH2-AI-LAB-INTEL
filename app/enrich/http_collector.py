@@ -16,6 +16,7 @@ from app.enrich.collector_runtime import (
     PerDomainLimiter,
     domain_of_url,
 )
+from app.enrich.url_safety import is_safe_public_http_url
 
 BOUNDED_SUBPATHS = (
     "/about",
@@ -25,6 +26,26 @@ BOUNDED_SUBPATHS = (
     "/customers",
     "/careers",
 )
+
+
+async def _safe_get(
+    client: httpx.AsyncClient, url: str, *, max_redirects: int = 5
+) -> httpx.Response:
+    current_url = url
+    for redirect_count in range(max_redirects + 1):
+        if not await is_safe_public_http_url(current_url):
+            raise ValueError("Unsafe URL or redirect target blocked")
+        response = await client.get(current_url, follow_redirects=False)
+        if response.status_code not in {301, 302, 303, 307, 308}:
+            return response
+        location = response.headers.get("location")
+        if not location:
+            return response
+        await response.aclose()
+        if redirect_count >= max_redirects:
+            raise ValueError("Redirect limit exceeded")
+        current_url = urljoin(current_url, location)
+    raise ValueError("Redirect limit exceeded")
 
 
 @dataclass(frozen=True)
@@ -95,6 +116,9 @@ async def collect_official_website_http(
     async def _fetch_candidate(
         client: httpx.AsyncClient, candidate: str
     ) -> Optional[HttpPageObservation]:
+        if not await is_safe_public_http_url(candidate):
+            errors.append(f"{candidate}:UnsafeURL")
+            return None
         if cache is not None:
             cached = cache.get(candidate)
             if cached is not None:
@@ -112,15 +136,15 @@ async def collect_official_website_http(
             if adaptive_limiter is not None and domain_limiter is not None:
                 async with adaptive_limiter.slot():
                     async with domain_limiter.slot(candidate):
-                        resp = await client.get(candidate)
+                        resp = await _safe_get(client, candidate)
             elif domain_limiter is not None:
                 async with domain_limiter.slot(candidate):
-                    resp = await client.get(candidate)
+                    resp = await _safe_get(client, candidate)
             elif adaptive_limiter is not None:
                 async with adaptive_limiter.slot():
-                    resp = await client.get(candidate)
+                    resp = await _safe_get(client, candidate)
             else:
-                resp = await client.get(candidate)
+                resp = await _safe_get(client, candidate)
 
             if resp.status_code == 429:
                 # Throttle only this offending domain rather than stalling unrelated companies globally.
@@ -179,7 +203,7 @@ async def collect_official_website_http(
 
     try:
         async with httpx.AsyncClient(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=timeout_seconds,
             headers={"User-Agent": "LH2-AI-Lab-Intel/1.0"},
         ) as client:

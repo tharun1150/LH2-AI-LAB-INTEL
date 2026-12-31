@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -519,6 +519,7 @@ class IntelligenceWorker:
                             IntelligenceJob.id,
                             IntelligenceJob.provider_name,
                             IntelligenceJob.provider_model,
+                            IntelligenceJob.provider_request_id,
                             IntelligenceJob.llm_raw_response,
                         ).where(
                             func.coalesce(
@@ -531,11 +532,13 @@ class IntelligenceWorker:
                         )
                     )
                 ).all()
-            for jid, prov, model, raw_resp in rows:
+            for jid, prov, model, request_id, raw_resp in rows:
                 if not prov or not model:
                     continue
                 key = (prov, model)
-                if raw_resp is not None:
+                if request_id:
+                    sig = f"request:{request_id}"
+                elif raw_resp is not None:
                     sig = hashlib.sha256(
                         json.dumps(raw_resp, sort_keys=True, default=str).encode("utf-8")
                     ).hexdigest()
@@ -553,17 +556,25 @@ class IntelligenceWorker:
 
     def _effective_global_daily_cap(self) -> int:
         if hasattr(self._judge, "total_daily_capacity"):
-            return max(
-                self._settings.intelligence_max_llm_calls_per_day,
-                int(self._judge.total_daily_capacity()),
-            )
+            provider_capacity = int(self._judge.total_daily_capacity())
+            if provider_capacity > 0:
+                return min(self._settings.intelligence_max_llm_calls_per_day, provider_capacity)
         return self._settings.intelligence_max_llm_calls_per_day
 
     async def _within_cost_budget(
-        self, session: AsyncSession, company_id: uuid.UUID
+        self,
+        session: AsyncSession,
+        company_id: uuid.UUID,
+        *,
+        reserved_global: int = 0,
+        reserved_company: int = 0,
     ) -> tuple[bool, str]:
         now = utc_now()
         day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:budget_key))"),
+            {"budget_key": f"lh2_llm_budget:{day_start.date().isoformat()}"},
+        )
         global_calls = (
             await session.execute(
                 select(func.count(IntelligenceJob.id)).where(
@@ -572,8 +583,8 @@ class IntelligenceWorker:
             )
         ).scalar_one()
         global_cap = self._effective_global_daily_cap()
-        if global_calls >= global_cap:
-            return False, f"Global daily LLM limit reached ({global_calls}/{global_cap})"
+        if global_calls + reserved_global >= global_cap:
+            return False, f"Global daily LLM limit reached ({global_calls + reserved_global}/{global_cap})"
 
         company_calls = (
             await session.execute(
@@ -583,8 +594,8 @@ class IntelligenceWorker:
                 )
             )
         ).scalar_one()
-        if company_calls >= self._settings.intelligence_max_llm_calls_per_company_day:
-            return False, f"Per-company daily LLM limit reached ({company_calls})"
+        if company_calls + reserved_company >= self._settings.intelligence_max_llm_calls_per_company_day:
+            return False, f"Per-company daily LLM limit reached ({company_calls + reserved_company})"
 
         return True, ""
 
@@ -1448,6 +1459,7 @@ class IntelligenceWorker:
         llm_provider: str,
         llm_model: str,
         raw_response: Optional[dict[str, Any]],
+        provider_request_id: Optional[str] = None,
     ) -> tuple[Optional[uuid.UUID], Optional[str], Optional[list[Any]], bool]:
         """Persist verdict + links + job state in Postgres; return info for bulk Sheet sync."""
         evaluated_at = utc_now()
@@ -1529,6 +1541,8 @@ class IntelligenceWorker:
                     job.response_received_at = evaluated_at
                 job.provider_name = llm_provider
                 job.provider_model = llm_model
+                if provider_request_id:
+                    job.provider_request_id = provider_request_id
                 job.verdict = sanitize_pg_json(verdict_dict)
                 job.execution_stage = "result_persisted"
                 job.result_persisted_at = evaluated_at
@@ -2194,10 +2208,17 @@ class IntelligenceWorker:
                     return
 
                 budget_ok_chunk: list[dict[str, Any]] = []
+                reserved_company_calls: dict[uuid.UUID, int] = {}
                 async with self._session_factory() as session:
                     async with session.begin():
                         for ctx in chunk:
-                            ok, reason = await self._within_cost_budget(session, ctx["company_id"])
+                            company_id = ctx["company_id"]
+                            ok, reason = await self._within_cost_budget(
+                                session,
+                                company_id,
+                                reserved_global=len(budget_ok_chunk),
+                                reserved_company=reserved_company_calls.get(company_id, 0),
+                            )
                             if not ok:
                                 job = await self._owns_job(session, ctx["job_id"], ctx["claim_generation"])
                                 if job is not None:
@@ -2217,14 +2238,30 @@ class IntelligenceWorker:
                                 outcomes.append(out)
                                 outcome_by_job_id[out.job_id] = out
                             else:
-                                budget_ok_chunk.append(ctx)
+                                job = await self._owns_job(
+                                    session, ctx["job_id"], ctx["claim_generation"]
+                                )
+                                if job is not None:
+                                    job.execution_stage = "request_started"
+                                    job.request_started_at = utc_now()
+                                    job.provider_name = self._judge.provider_name
+                                    job.provider_model = self._judge.provider_model
+                                    rr = await session.get(ResearchRun, ctx["research_run_id"])
+                                    if rr is not None:
+                                        rr.status = "evaluating"
+                                    budget_ok_chunk.append(ctx)
+                                    reserved_company_calls[company_id] = (
+                                        reserved_company_calls.get(company_id, 0) + 1
+                                    )
 
                 if not budget_ok_chunk:
                     return
 
                 eval_started_dt = utc_now()
                 eval_t0 = time.monotonic()
-                valid_verdicts: dict[str, tuple[CompanyVerdict, str, str, dict[str, Any]]] = {}
+                valid_verdicts: dict[
+                    str, tuple[CompanyVerdict, str, str, dict[str, Any], Optional[str]]
+                ] = {}
                 missing_ctxs: list[dict[str, Any]] = []
                 if len(budget_ok_chunk) > 1 and hasattr(self._judge, "evaluate_batch"):
                     try:
@@ -2253,6 +2290,7 @@ class IntelligenceWorker:
                                     batch_res.provider_name,
                                     batch_res.provider_model,
                                     batch_res.raw_response,
+                                    batch_res.provider_request_id,
                                 )
                             else:
                                 missing_ctxs.append(c)
@@ -2310,6 +2348,7 @@ class IntelligenceWorker:
                             res.provider_name,
                             res.provider_model,
                             res.raw_response,
+                            res.provider_request_id,
                         )
                     except RateLimitLLMError as exc:
                         rate_limited_event.set()
@@ -2423,7 +2462,7 @@ class IntelligenceWorker:
                 for c in budget_ok_chunk:
                     if c["source_row_id"] not in valid_verdicts:
                         continue
-                    v, prov, model_name, raw_resp = valid_verdicts[c["source_row_id"]]
+                    v, prov, model_name, raw_resp, request_id = valid_verdicts[c["source_row_id"]]
                     try:
                         dec = compute_backend_verdict(
                             verdict=v,
@@ -2473,6 +2512,7 @@ class IntelligenceWorker:
                         llm_provider=prov,
                         llm_model=model_name,
                         raw_response=raw_resp,
+                        provider_request_id=request_id,
                     )
                     if vid is not None:
                         async with self._session_factory() as session:

@@ -53,11 +53,12 @@ def test_root_serves_json_and_html() -> None:
 
 
 def test_intelligence_query_returns_503_without_database_url(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.api.intelligence_routes.get_settings",
-        lambda: Settings(_env_file=None, database_url=None),
-    )
-    response = client.get("/api/v1/verdicts")
-    assert response.status_code == 503
-    live_resp = client.get("/api/v1/dashboard/live")
-    assert live_resp.status_code == 503
+    test_cfg = Settings(_env_file=None, database_url=None, admin_api_key="test-key")
+    monkeypatch.setattr("app.api.intelligence_routes.get_settings", lambda: test_cfg)
+    monkeypatch.setattr("app.core.security.get_settings", lambda: test_cfg)
+    assert client.get("/api/v1/verdicts").status_code == 401
+
+    headers = {"X-Admin-API-Key": "test-key"}
+    assert client.get("/api/v1/verdicts", headers=headers).status_code == 503
+    assert client.get("/api/v1/dashboard/live", headers=headers).status_code == 503
+    assert client.get("/api/v1/dashboard/sheet-status", headers=headers).status_code == 503

@@ -6,6 +6,7 @@ from urllib.parse import urljoin, urlsplit
 
 from app.database.base import sanitize_pg_text
 from app.enrich.collector_runtime import domain_of_url
+from app.enrich.url_safety import is_safe_public_http_url
 
 _DEEP_LINK_TOKENS = ("/products", "/product", "/solutions", "/enterprise", "/platform", "/about")
 _BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
@@ -35,6 +36,15 @@ async def _abort_heavy_assets(route: Any) -> None:
         await route.abort()
     else:
         await route.continue_()
+
+
+async def _allow_safe_browser_request(route: Any) -> None:
+    if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
+        await route.abort()
+    elif await is_safe_public_http_url(route.request.url):
+        await route.continue_()
+    else:
+        await route.abort()
 
 
 @dataclass(frozen=True)
@@ -131,13 +141,23 @@ class SharedBrowserPool:
     ) -> BrowserVerificationResult:
         """Two-level Playwright check: lightweight homepage first, conditional deep subpage only if needed."""
         target_url = _select_browser_target_url(url)
+        if not await is_safe_public_http_url(target_url):
+            return BrowserVerificationResult(
+                requested_url=target_url,
+                final_url=target_url,
+                title="",
+                text_excerpt="",
+                status="blocked",
+                collection_method="playwright",
+                error="Unsafe URL or redirect target blocked",
+            )
         async with self._sem:
             try:
                 browser = await self._ensure_browser()
                 context = await browser.new_context()
                 try:
                     page = await context.new_page()
-                    await page.route("**/*", _abort_heavy_assets)
+                    await page.route("**/*", _allow_safe_browser_request)
                     nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
                     nav_status = nav_resp.status if nav_resp is not None else None
                     title = (await page.title() or "").strip()
