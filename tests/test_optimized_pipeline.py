@@ -661,3 +661,71 @@ def test_verdict_clamps_long_lists_and_matches_criterion_display_names() -> None
     assert dec.backend_score == 75.75
     assert dec.fit_score == 76
     assert dec.fit == "fit"
+
+
+@pytest.mark.asyncio
+async def test_in_row_source_sheet_writeback_and_loop_protection() -> None:
+    from datetime import datetime, timezone
+    from app.integrations.google_sheets.writer import IN_ROW_OUTPUT_HEADERS
+
+    # 1. Writing IN_ROW_OUTPUT_HEADERS onto Sheet1 must NEVER change schema_hash or content_hash.
+    now = datetime.now(timezone.utc)
+    base_values = [
+        [],
+        [],
+        [],
+        ["company_name", "website_url", "linkedin_url", "Company ID"],
+        ["Sarvam AI", "https://www.sarvam.ai", "https://linkedin.com/company/sarvam-ai", "CMP-001"],
+    ]
+    with_outputs = [
+        [],
+        [],
+        [],
+        ["company_name", "website_url", "linkedin_url", "Company ID", ""] + IN_ROW_OUTPUT_HEADERS,
+        ["Sarvam AI", "https://www.sarvam.ai", "https://linkedin.com/company/sarvam-ai", "CMP-001", ""]
+        + ["fit", "81", "0.9", "Strong fit", "GPUs?", "https://www.sarvam.ai", "LLM", "None", "True", "1", "gemini-3.1-flash-lite", "2026-12-31"],
+    ]
+    snap_before = parse_sheet_values(
+        spreadsheet_id="s1",
+        worksheet_name="Sheet1",
+        values=base_values,
+        source_revision="1",
+        started_read_at=now,
+        completed_read_at=now,
+    )
+    snap_after = parse_sheet_values(
+        spreadsheet_id="s1",
+        worksheet_name="Sheet1",
+        values=with_outputs,
+        source_revision="2",
+        started_read_at=now,
+        completed_read_at=now,
+    )
+    assert snap_before.headers == snap_after.headers == ("company_name", "website", "notes", "source_row_id")
+    assert snap_before.schema_hash == snap_after.schema_hash
+    assert snap_before.content_hash == snap_after.content_hash
+
+    # 2. batch_upsert_source_verdicts locates Company ID in Col D (Row 4) and updates exact F..Q cells.
+    values_api = MagicMock()
+    values_api.get.return_value = MagicMock(execute=lambda: {"values": base_values})
+    batch_update_mock = MagicMock(execute=lambda: {})
+    values_api.batchUpdate.return_value = batch_update_mock
+
+    sheets_svc = MagicMock()
+    sheets_svc.spreadsheets.return_value.values.return_value = values_api
+    factory = MagicMock()
+    factory.build_sheets_writer_service.return_value = sheets_svc
+
+    writer = GoogleSheetsVerdictWriter(client_factory=factory, max_retries=0)
+    matched = await writer.batch_upsert_source_verdicts(
+        spreadsheet_id="s1",
+        worksheet_name="Sheet1",
+        entries=[
+            ("CMP-001", ["CMP-001", "Sarvam AI", "https://www.sarvam.ai"] + ["x"] * len(IN_ROW_OUTPUT_HEADERS)),
+            ("UNKNOWN-ID", ["UNKNOWN-ID", "Ghost", "https://ghost.ai"] + ["y"] * len(IN_ROW_OUTPUT_HEADERS)),
+        ],
+    )
+    assert matched == 1
+    body = values_api.batchUpdate.call_args.kwargs["body"]
+    ranges = [d["range"] for d in body["data"]]
+    assert ranges == ["'Sheet1'!F4:Q4", "'Sheet1'!F5:Q5"]

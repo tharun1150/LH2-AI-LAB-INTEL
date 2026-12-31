@@ -373,6 +373,29 @@ class IntelligenceWorker:
         else:
             self._sheet_writer = None
 
+    async def _sync_source_sheet_entries(
+        self,
+        spreadsheet_id: str,
+        entries_with_ws: list[tuple[str, Optional[str], list[Any]]],
+    ) -> None:
+        """Mirror verdict output columns back onto matching rows of the source input worksheet(s)."""
+        if not (
+            self._settings.intelligence_writeback_source_sheet
+            and self._sheet_writer is not None
+            and hasattr(self._sheet_writer, "batch_upsert_source_verdicts")
+        ):
+            return
+        by_src_ws: dict[str, list[tuple[str, list[Any]]]] = {}
+        for source_row_id, src_ws, row_values in entries_with_ws:
+            if src_ws and src_ws != self._settings.intelligence_writeback_worksheet:
+                by_src_ws.setdefault(src_ws, []).append((source_row_id, row_values))
+        for src_ws, src_entries in by_src_ws.items():
+            await self._sheet_writer.batch_upsert_source_verdicts(
+                spreadsheet_id=spreadsheet_id,
+                worksheet_name=src_ws,
+                entries=src_entries,
+            )
+
     async def _claim_next_job(self) -> Optional[tuple[uuid.UUID, int]]:
         now = utc_now()
         lease_expiry = now + timedelta(seconds=self._settings.ingestion_lease_seconds)
@@ -535,6 +558,7 @@ class IntelligenceWorker:
                 company_name = src_rec.source_company_name
                 website = src_rec.source_website
                 spreadsheet_id = source.spreadsheet_id if source is not None else None
+                source_worksheet_name = source.worksheet_name if source is not None else None
                 profile_version = job.profile_version
                 expected_input_hash = job.input_hash or src_rec.company_data_hash
                 evidence_snapshot = job.evidence_snapshot
@@ -1065,6 +1089,9 @@ class IntelligenceWorker:
                     source_row_id=source_row_id,
                     row_values=row_values,
                 )
+                await self._sync_source_sheet_entries(
+                    spreadsheet_id, [(source_row_id, source_worksheet_name, row_values)]
+                )
                 writeback_status = "written"
                 sync_log_status = "synced"
             except Exception as exc:
@@ -1145,7 +1172,7 @@ class IntelligenceWorker:
                 )
             ).all()
 
-        pending_by_sheet: dict[str, list[tuple[uuid.UUID, str, list[Any]]]] = {}
+        pending_by_sheet: dict[str, list[tuple[uuid.UUID, str, Optional[str], list[Any]]]] = {}
         for sync_log, verdict, src_rec, source, job in rows:
             ev_urls: list[str] = []
             async with self._session_factory() as session:
@@ -1182,7 +1209,7 @@ class IntelligenceWorker:
                 evaluated_at_iso=verdict.created_at.isoformat(),
             )
             pending_by_sheet.setdefault(source.spreadsheet_id, []).append(
-                (sync_log.id, src_rec.source_row_id, row_values)
+                (sync_log.id, src_rec.source_row_id, source.worksheet_name, row_values)
             )
 
         for spreadsheet_id, group in pending_by_sheet.items():
@@ -1191,7 +1218,11 @@ class IntelligenceWorker:
                     await self._sheet_writer.batch_upsert_verdicts(
                         spreadsheet_id=spreadsheet_id,
                         worksheet_name=self._settings.intelligence_writeback_worksheet,
-                        entries=[(sid, rvals) for _, sid, rvals in group],
+                        entries=[(sid, rvals) for _, sid, _, rvals in group],
+                    )
+                    await self._sync_source_sheet_entries(
+                        spreadsheet_id,
+                        [(sid, src_ws, rvals) for _, sid, src_ws, rvals in group],
                     )
                     async with self._session_factory() as session:
                         async with session.begin():
@@ -1215,7 +1246,7 @@ class IntelligenceWorker:
                                     db_log.last_error = err_msg
                     continue
 
-            for log_id, source_row_id, row_values in group:
+            for log_id, source_row_id, _, row_values in group:
                 try:
                     await self._sheet_writer.upsert_verdict(
                         spreadsheet_id=spreadsheet_id,
@@ -1554,6 +1585,7 @@ class IntelligenceWorker:
                         "company_name": src_rec.source_company_name,
                         "website": src_rec.source_website,
                         "spreadsheet_id": source.spreadsheet_id if source else None,
+                        "source_worksheet_name": source.worksheet_name if source else None,
                         "profile_version": job.profile_version,
                         "expected_input_hash": job.input_hash or src_rec.company_data_hash,
                         "evidence_snapshot": job.evidence_snapshot,
@@ -2055,6 +2087,13 @@ class IntelligenceWorker:
                                     source_row_id=ctx["source_row_id"],
                                     row_values=rvals,
                                 )
+                        await self._sync_source_sheet_entries(
+                            sid,
+                            [
+                                (ctx["source_row_id"], ctx.get("source_worksheet_name"), rvals)
+                                for ctx, _, rvals in group
+                            ],
+                        )
                         sync_status = "synced"
                         sync_err = None
                         break

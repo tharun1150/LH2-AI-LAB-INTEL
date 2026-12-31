@@ -40,6 +40,23 @@ HEADER_ALIASES: dict[str, str] = {
 
 REQUIRED_CANONICAL_HEADERS = ("source_row_id", "company_name", "website")
 
+MANAGED_OUTPUT_HEADER_KEYS = frozenset(
+    {
+        "fit_verdict",
+        "fit_score",
+        "confidence",
+        "reasoning",
+        "follow_up_question",
+        "evidence_urls",
+        "key_signals",
+        "risks",
+        "is_ai_lab",
+        "profile_version",
+        "model",
+        "evaluated_at",
+    }
+)
+
 
 @dataclass(frozen=True)
 class RawSnapshotRow:
@@ -129,7 +146,14 @@ def parse_sheet_values(
         )
 
     raw_headers = [str(cell) if cell is not None else "" for cell in values[header_idx]]
-    canonical_headers = tuple(normalize_header_name(h, column_mapping) for h in raw_headers)
+    all_headers = [normalize_header_name(h, column_mapping) for h in raw_headers]
+    # Ignore app-managed verdict output columns on the source tab so write-back never triggers loops.
+    input_columns = [
+        (col_idx, h)
+        for col_idx, h in enumerate(all_headers)
+        if h and h.replace("-", "_") not in MANAGED_OUTPUT_HEADER_KEYS
+    ]
+    canonical_headers = tuple(h for _, h in input_columns)
     required = tuple(required_columns) if required_columns else REQUIRED_CANONICAL_HEADERS
     missing_headers = [h for h in required if h not in canonical_headers]
     if missing_headers:
@@ -139,14 +163,16 @@ def parse_sheet_values(
 
     parsed_rows: list[RawSnapshotRow] = []
     for idx, row_values in enumerate(values[header_idx + 1 :], start=header_idx + 2):
-        if not any(str(cell).strip() for cell in row_values if cell is not None):
-            continue
         raw_record: dict[str, Any] = {}
-        for col_idx, canonical_key in enumerate(canonical_headers):
-            if not canonical_key:
-                continue
+        has_input_value = False
+        for col_idx, canonical_key in input_columns:
             cell_value = row_values[col_idx] if col_idx < len(row_values) else ""
-            raw_record[canonical_key] = "" if cell_value is None else str(cell_value)
+            str_val = "" if cell_value is None else str(cell_value)
+            if str_val.strip():
+                has_input_value = True
+            raw_record[canonical_key] = str_val
+        if not has_input_value:
+            continue
         parsed_rows.append(RawSnapshotRow(row_number=idx, raw_data=raw_record))
 
     rev_before = source_revision_before if source_revision_before is not None else source_revision
