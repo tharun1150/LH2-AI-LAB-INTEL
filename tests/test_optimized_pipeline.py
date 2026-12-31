@@ -1135,3 +1135,34 @@ async def test_concurrent_missing_recovery_and_progressive_sheet_flush(opt_db_fa
     assert all(o.status == "completed" and o.sheet_writeback_status == "written" for o in outcomes)
     assert judge.max_in_flight >= 2  # Missing retries ran concurrently, not sequentially!
     assert {"Results", "Sheet1", "Evidence", "Pipeline Runs"}.issubset(set(writer.tabs_written))
+
+
+@pytest.mark.asyncio
+async def test_embedded_coordinator_starts_wakes_and_stops(monkeypatch) -> None:
+    from app.core.embedded_worker import EmbeddedPipelineCoordinator
+
+    assert Settings(_env_file=None).enable_embedded_workers is False
+
+    coord = EmbeddedPipelineCoordinator()
+    calls = 0
+    done_event = asyncio.Event()
+
+    async def _fake_cycle(self, session_factory, settings, *, force_safety_scan=False):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            done_event.set()
+        return {"reconciled": 0, "outbox": 0, "retried_syncs": 0, "intelligence_processed": 0}
+
+    monkeypatch.setattr(EmbeddedPipelineCoordinator, "run_once_cycle", _fake_cycle)
+    cfg = Settings(_env_file=None, enable_embedded_workers=True, embedded_worker_poll_seconds=60.0)
+    await coord.start(object(), cfg)
+    try:
+        assert coord.is_running() is True
+        await asyncio.sleep(2.15)  # wait past initial 2s health grace delay
+        coord.wake(delay_seconds=0.02)
+        await asyncio.wait_for(done_event.wait(), timeout=2.0)
+        assert calls >= 2
+    finally:
+        await coord.stop()
+        assert coord.is_running() is False

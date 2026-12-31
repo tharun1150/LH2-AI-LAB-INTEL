@@ -9,9 +9,10 @@ from sqlalchemy import text
 
 from app.api.intelligence_routes import router as intelligence_router
 from app.core.config import get_settings
+from app.core.embedded_worker import embedded_worker_controller
 from app.core.logging import configure_logging
 from app.core.metrics import metrics
-from app.database.session import dispose_engine, get_engine
+from app.database.session import dispose_engine, get_engine, get_session_factory
 from app.modules.ingestion.api.notification_webhook import router as ingestion_router
 
 
@@ -19,9 +20,12 @@ from app.modules.ingestion.api.notification_webhook import router as ingestion_r
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     configure_logging(settings.log_level)
+    if settings.enable_embedded_workers and settings.database_url:
+        await embedded_worker_controller.start(get_session_factory(), settings)
     try:
         yield
     finally:
+        await embedded_worker_controller.stop()
         await dispose_engine()
 
 

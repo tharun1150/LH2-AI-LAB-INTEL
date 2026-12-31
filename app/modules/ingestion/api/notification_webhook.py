@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.embedded_worker import embedded_worker_controller
 from app.core.security import require_admin_api_key
 from app.database.base import utc_now
 from app.database.session import get_db_session
@@ -59,6 +60,11 @@ async def receive_google_drive_notification(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=result.detail,
+        )
+    if result.outcome == "accepted":
+        settings = get_settings()
+        embedded_worker_controller.wake(
+            delay_seconds=float(settings.ingestion_debounce_seconds) + 0.5
         )
     return {
         "outcome": result.outcome,
@@ -133,6 +139,7 @@ async def trigger_manual_reconciliation(
             max_debounce_seconds=settings.ingestion_max_debounce_seconds,
             priority=20,
         )
+    embedded_worker_controller.wake()
     return {
         "request_id": str(req.id),
         "source_id": str(source_id),

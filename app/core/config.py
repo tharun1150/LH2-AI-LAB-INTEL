@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     # API Security
     admin_api_key: Optional[str] = None
 
+    # Single-container auto-execution (enabled in Render Docker image; disabled in Compose/tests)
+    enable_embedded_workers: bool = False
+    embedded_worker_poll_seconds: float = Field(default=15.0, gt=0)
+    embedded_worker_max_jobs_per_cycle: int = Field(default=25, ge=1, le=100)
+
     # Ingestion / Reconciliation tuning
     ingestion_debounce_seconds: int = Field(default=10, ge=0)
     ingestion_max_debounce_seconds: int = Field(default=60, ge=0)

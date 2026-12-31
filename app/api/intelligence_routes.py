@@ -9,6 +9,7 @@ from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.embedded_worker import embedded_worker_controller
 from app.core.security import require_admin_api_key
 from app.database.base import utc_now
 from app.database.session import get_session_factory
@@ -536,6 +537,9 @@ async def trigger_pipeline_run(
                     )
                     request_ids.append(str(req.id))
 
+    if request_ids:
+        embedded_worker_controller.wake()
+
     return {
         "status": "accepted",
         "sources_enqueued": len(request_ids),
@@ -622,7 +626,7 @@ async def connect_google_sheet_source(
 ) -> dict[str, Any]:
     """Verify read access to a Google Sheet URL/ID and switch it to active primary source."""
     try:
-        return await connect_and_activate_source(
+        result = await connect_and_activate_source(
             session_factory,
             settings,
             sheet_url_or_id=body.sheet_url_or_id,
@@ -633,6 +637,9 @@ async def connect_google_sheet_source(
             snapshot_reader=snapshot_reader,
             probe_service=probe_service,
         )
+        if body.enqueue_sync and result.get("reconciliation_request_id"):
+            embedded_worker_controller.wake()
+        return result
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

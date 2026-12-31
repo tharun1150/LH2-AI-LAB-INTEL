@@ -1,8 +1,10 @@
 # LH2 AI Lab Intel
 
-End-to-end **LH2 Company Intelligence Agent** built with FastAPI, PostgreSQL (Neon), SQLAlchemy 2 async, Alembic, Google Sheets/Drive hybrid ingestion, separated HTTPX + RSS + Playwright evidence collection, Gemini structured evaluation with backend Python scoring, and idempotent Google Sheets write-back.
+End-to-end **LH2 Company Intelligence Agent** built with FastAPI, React, PostgreSQL (Neon), SQLAlchemy 2 async, Alembic, Google Sheets/Drive hybrid ingestion, separated HTTPX + RSS + Playwright evidence collection, quota-aware multi-provider LLM evaluation with backend Python scoring, and idempotent 4-tab Google Sheets write-back.
 
-## End-to-End Architecture (7 Domains · 23 Tables)
+- **Live Deployed App:** https://lh2-ai-automation.onrender.com *(unlocks with `X-Admin-API-Key`)*
+
+## End-to-End Architecture (7 Domains · 25 Tables)
 
 ```mermaid
 flowchart TD
@@ -29,10 +31,10 @@ flowchart TD
     P --> Q["Backend Weighted Scoring + Confidence / Browser / Conflict Rules"]
     Q --> R["Persist Verdicts & Links (verdicts, verdict_evidence)"]
     O1 --> R
-    R --> S["Idempotent Google Sheets Write-Back (Results Tab + sheet_sync_logs)"]
+    R --> S["Idempotent 4-Tab Google Sheets Write-Back (Sheet1, Results, Evidence, Pipeline Runs)"]
 ```
 
-### PostgreSQL Schema (23 tables across 7 domains)
+### PostgreSQL Schema (25 tables across 7 domains)
 | Domain | Tables | Count |
 |---|---|---:|
 | 1. Source management | `data_sources`, `source_channels`, `source_checkpoints` | 3 |
@@ -41,7 +43,7 @@ flowchart TD
 | 4. Companies | `companies`, `source_company_records` | 2 |
 | 5. Audit & safety | `sync_run_items`, `company_change_history`, `ingestion_anomalies` | 3 |
 | 6. Downstream work | `outbox_events`, `intelligence_jobs` | 2 |
-| 7. Company intelligence | `target_profiles`, `target_profile_versions`, `research_runs`, `signal_tasks`, `evidence_records`, `verdicts`, `verdict_evidence`, `sheet_sync_logs` | 8 |
+| 7. Company intelligence | `target_profiles`, `target_profile_versions`, `research_runs`, `signal_tasks`, `evidence_records`, `verdicts`, `verdict_evidence`, `sheet_sync_logs`, `batches`, `stage_runs` | 10 |
 
 ## Target Profile Definition (Configurable)
 
@@ -71,12 +73,14 @@ Three tracked `signal_tasks` run per company `ResearchRun`:
 
 ## Deployment Processes & On-Demand API
 All processes share this single codebase and connect to Neon Postgres:
-- **API Web Service (Render):** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`
-  - `GET /`: React dashboard UI (browsers) or JSON service index (API clients)
+- **Docker / Render Web Service (`Dockerfile`):** Runs `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` with `ENABLE_EMBEDDED_WORKERS=true` so Google Drive webhooks and UI **Sync & Start** requests wake an in-process background worker cycle right away (no 30-minute wait for the next cron), in addition to periodic channel renewal every 30 min. Set `ENABLE_EMBEDDED_WORKERS=false` in Docker Compose where dedicated worker containers run.
+  - `GET /`: React dashboard UI (browsers, `Cache-Control: no-store`) or JSON service index (API clients) — includes live Sheet sync detector, `+ Connect / Switch Sheet` modal, 30s rolling window & change bar graph, ETA pie chart, last-30m completion pie chart, instant fit verdict filtering, and evidence drawer
   - `GET /health`, `GET /health/ready`, `GET /metrics`: liveness, DB readiness, and metrics
-  - `GET /api/v1/dashboard/live`: live Google Sheet link, New/Changed/Unchanged stats, ETA in minutes, and side-by-side Sheet + verdict rows
-  - `GET /api/v1/companies`, `GET /api/v1/companies/{source_row_id}`, `GET /api/v1/verdicts`: query persisted verdicts, reasoning, follow-up questions, signal tasks, and evidence on demand
-  - `POST /api/v1/pipeline/run` (`X-Admin-API-Key`): trigger end-to-end ingestion, outbox dispatch, research, Gemini judgment, and `Results` tab write-back (`Company ID`, `Company`, `Website`, `Fit Verdict`, `Fit Score`, `Confidence`, `Reasoning`, `Follow-up Question`, `Evidence URLs`, `Key Signals`, `Risks`, `Is AI Lab`, `Profile Version`, `Model`, `Evaluated At`) on demand
+  - Protected routes (`X-Admin-API-Key`):
+    - `GET /api/v1/dashboard/live`, `GET /api/v1/dashboard/sheet-status`: live Sheet link, New/Changed/Unchanged stats, invalid row alerts, ETA in minutes, and side-by-side Sheet + verdict rows
+    - `GET /api/v1/sources`, `POST /api/v1/sources/connect`: list connected Google Sheets or validate & switch to a new Google Sheet URL/ID cleanly
+    - `GET /api/v1/companies`, `GET /api/v1/companies/{source_record_id}`, `GET /api/v1/verdicts`: query persisted verdicts, reasoning, follow-up questions, signal tasks, and evidence on demand
+    - `POST /api/v1/pipeline/run`: trigger end-to-end ingestion, outbox dispatch, research, LLM judgment, and **4-tab Sheets write-back** (`Sheet1` in-row columns, `Results`, `Evidence`, and `Pipeline Runs`) on demand
 - **Scheduled Pipeline (GitHub Actions `.github/workflows/pipeline.yml`, every 30 min):**
   1. `python -m scheduler.periodic_scheduler --once` (safety scan + Drive channel renewal + staging retention)
   2. `python -m app.modules.ingestion.workers.reconciliation_worker --once --max-items 100 --max-seconds 300` (drains queued reconciliations)
@@ -104,7 +108,7 @@ pip install -r requirements-dev.txt
 # Unit + API tests (no DB required)
 pytest -v
 
-# Full suite including real PostgreSQL + Alembic roundtrip tests (all 23 tables)
+# Full suite including real PostgreSQL + Alembic roundtrip tests (all 25 tables)
 TEST_DATABASE_URL=postgresql://lh2:lh2@localhost:5432/lh2_test pytest -v
 ```
 
@@ -142,7 +146,8 @@ Implemented inside the existing FastAPI + Neon PostgreSQL (`SKIP LOCKED`) stack 
 - **Two-level shared Playwright pool ([app/enrich/browser.py](app/enrich/browser.py)):** Reuses one Chromium process with isolated `BrowserContext`s (`INTELLIGENCE_BROWSER_MAX_PAGES=3`), blocks non-text assets (`image`, `media`, `font`, `stylesheet`) via `page.route()`, runs lightweight homepage verification for every company, and performs conditional deep subpage crawling (`/products`, `/solutions`, `/enterprise`, `/about`) only when rendered text is thin (`< 200` chars).
 - **Domain cache, per-domain limiter & adaptive concurrency ([app/enrich/collector_runtime.py](app/enrich/collector_runtime.py)):** TTL-bound canonical-URL source cache (never caches fit verdicts across companies), max `2` concurrent requests per host with `429` cooldowns, and AIMD concurrency scaling.
 - **5-provider quota-aware LLM gateway & compact batching ([app/llm_gateway.py](app/llm_gateway.py), [app/judge.py](app/judge.py)):** Round-robins and fails over across up to **5 distinct free-tier providers** (1 key per provider: Gemini, Groq, Cerebras, OpenRouter, generic OpenAI-compatible fallback — never duplicate accounts for the same provider), enforces RPM/TPM/daily limits with circuit breakers, packs whole `verified` + `independent` evidence items inside token budgets (no mid-string JSON slicing), processes in **25-job checkpoint waves** (`INTELLIGENCE_WAVE_SIZE=25`), and evaluates up to `5` independent companies per LLM request.
-- **Bulk Google Sheets sync ([app/integrations/google_sheets/writer.py](app/integrations/google_sheets/writer.py)):** `batch_upsert_verdicts()` groups updates into a single `batchUpdate` and single `append` per spreadsheet.
+- **Coalesced 4-tab Google Sheets sync ([app/integrations/google_sheets/writer.py](app/integrations/google_sheets/writer.py)):** Progressive chunk flushes parallelize `Results`, `Sheet1`, `Evidence`, and `Pipeline Runs` writes (`batchUpdate` + `append`) while caching verified tab headers and write credentials.
+- **Optional local Ollama Tier-2 backup (`LOCAL_LLM_ENABLED=true`):** Falls back to local OpenAI-compatible inference (e.g., `qwen2.5:3b`) only if all cloud free-tier APIs are exhausted or cooling down.
 
 **Measured local benchmark (collection only, excluding LLM latency):** 5 real companies (`Sarvam AI`, `Krutrim`, `Neysa`, `Uniphore`, `Yellow.ai`) across all 3 live signals (`httpx`, `rss`, `playwright`) completed in **`5.48s`** (`adaptive_limit` scaled `6 → 9`; `5/5` browser-verified).
 
