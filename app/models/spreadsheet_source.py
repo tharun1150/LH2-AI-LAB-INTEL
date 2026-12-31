@@ -40,6 +40,22 @@ class DataSource(Base, TimestampMixin):
     range_config: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+    schema_version: Mapped[int] = mapped_column(
+        nullable=False, default=1, server_default="1"
+    )
+    column_mapping: Mapped[dict[str, str]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    required_columns: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=lambda: ["source_row_id", "company_name", "website"],
+        server_default=text("""'["source_row_id", "company_name", "website"]'::jsonb"""),
+    )
+    schema_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    last_validated_schema_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="active", server_default="active"
     )

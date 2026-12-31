@@ -54,6 +54,10 @@ class IntelligenceJob(Base):
         UUID(as_uuid=True), ForeignKey("outbox_events.id", ondelete="RESTRICT"), nullable=False
     )
     job_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    input_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    profile_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="pending", server_default="pending"

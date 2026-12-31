@@ -18,6 +18,7 @@ from app.integrations.google_sheets.snapshot_reader import (
     GoogleSheetsSnapshotReader,
     SnapshotReader,
 )
+from app.models.ingestion_anomaly import IngestionAnomaly
 from app.models.ingestion_run import IngestionRun
 from app.models.reconciliation_request import ReconciliationRequest
 from app.modules.ingestion.repositories.run_repository import RunRepository
@@ -69,10 +70,11 @@ class ReconciliationService:
         worker_id: str,
     ) -> ReconciliationOutcome:
         started_monotonic = time.monotonic()
+        claim_generation = request.lease_generation
         lag_seconds = max(0.0, (utc_now() - request.requested_at).total_seconds())
         metrics.set_queue_lag(lag_seconds)
 
-        # Transaction A: Create run record and verify source configuration.
+        # Transaction A: Verify source config and create run record with fencing generation.
         async with self._session_factory() as session:
             async with session.begin():
                 lock_ok = await self._run_repo.try_acquire_source_lock(session, request.source_id)
@@ -103,12 +105,16 @@ class ReconciliationService:
                     source_id=source.id,
                     request_id=request.id,
                     trigger_type=request.trigger_type,
+                    lease_generation=claim_generation,
                 )
                 await self._run_repo.update_run_status(session, run_id=run.id, status="reading")
                 run_id = run.id
                 spreadsheet_id = source.spreadsheet_id
                 worksheet_name = source.worksheet_name
                 range_config = dict(source.range_config or {})
+                column_mapping = dict(source.column_mapping or {}) or None
+                required_columns = list(source.required_columns or []) or None
+                expected_schema_hash = source.schema_hash
 
         # External read (no DB transaction held open while calling Google APIs).
         try:
@@ -116,6 +122,8 @@ class ReconciliationService:
                 spreadsheet_id=spreadsheet_id,
                 worksheet_name=worksheet_name,
                 range_config=range_config,
+                column_mapping=column_mapping,
+                required_columns=required_columns,
             )
             prepared_rows = validate_and_prepare_rows(raw_snapshot.rows)
         except TransientGoogleAPIError as exc:
@@ -139,6 +147,7 @@ class ReconciliationService:
                 retryable=False,
                 retry_after_seconds=None,
                 started_monotonic=started_monotonic,
+                anomaly_type="schema_change" if exc.__class__.__name__ == "SnapshotSchemaError" else None,
             )
         except Exception as exc:
             return await self._handle_failure(
@@ -152,25 +161,70 @@ class ReconciliationService:
                 started_monotonic=started_monotonic,
             )
 
+        # Schema versioning guard: block sync & deletions if headers changed unexpectedly.
+        if expected_schema_hash is not None and raw_snapshot.schema_hash != expected_schema_hash:
+            return await self._handle_failure(
+                run_id=run_id,
+                request_id=request.id,
+                source_id=request.source_id,
+                error_code="SCHEMA_VALIDATION_FAILED",
+                error_message=(
+                    f"Source schema hash changed from {expected_schema_hash} "
+                    f"to {raw_snapshot.schema_hash}; update schema mapping to proceed"
+                ),
+                retryable=False,
+                retry_after_seconds=None,
+                started_monotonic=started_monotonic,
+                anomaly_type="schema_change",
+                anomaly_details={
+                    "expected_schema_hash": expected_schema_hash,
+                    "observed_schema_hash": raw_snapshot.schema_hash,
+                    "observed_headers": list(raw_snapshot.headers),
+                },
+            )
+
         rows_received = len(prepared_rows)
         rows_valid = sum(1 for r in prepared_rows if r.validation_status == "valid")
         rows_invalid = rows_received - rows_valid
+        duplicate_id_count = sum(
+            1
+            for r in prepared_rows
+            if any(err.get("code") == "duplicate_source_row_id" for err in r.validation_errors)
+        )
 
         # Transaction B: Persist immutable incoming snapshot and bulk-insert staging rows.
         try:
             async with self._session_factory() as session:
                 async with session.begin():
-                    await self._run_repo.renew_lease(
+                    renewed = await self._run_repo.renew_lease(
                         session,
                         request_id=request.id,
                         worker_id=worker_id,
+                        lease_generation=claim_generation,
                         lease_seconds=self._settings.ingestion_lease_seconds,
                     )
-                    await self._run_repo.update_run_status(session, run_id=run_id, status="staging")
+                    if not renewed:
+                        return await self._abort_lease_lost(
+                            session,
+                            run_id=run_id,
+                            request_id=request.id,
+                            source_id=request.source_id,
+                            worker_id=worker_id,
+                            claim_generation=claim_generation,
+                        )
+                    await self._run_repo.update_run_status(
+                        session,
+                        run_id=run_id,
+                        status="staging",
+                        consistency_status=raw_snapshot.consistency_status,
+                    )
                     snapshot = await self._staging_repo.create_snapshot(
                         session,
                         run_id=run_id,
                         source_revision=raw_snapshot.source_revision,
+                        source_revision_before=raw_snapshot.source_revision_before,
+                        source_revision_after=raw_snapshot.source_revision_after,
+                        consistency_status=raw_snapshot.consistency_status,
                         started_read_at=raw_snapshot.started_read_at,
                         completed_read_at=raw_snapshot.completed_read_at,
                         is_complete=raw_snapshot.is_complete,
@@ -198,7 +252,7 @@ class ReconciliationService:
                 started_monotonic=started_monotonic,
             )
 
-        # Transaction C: Classify, apply changes, history, missing rules, outbox, checkpoint, finalize.
+        # Transaction C: Strict fencing check (worker_id + lease_generation), detect, verify safety, apply.
         try:
             async with self._session_factory() as session:
                 async with session.begin():
@@ -214,28 +268,15 @@ class ReconciliationService:
                         current_req is None
                         or current_req.status != "running"
                         or current_req.locked_by != worker_id
+                        or current_req.lease_generation != claim_generation
                     ):
-                        logger.warning(
-                            "Aborting stale reconciliation commit; lease lost to another worker",
-                            extra={
-                                "run_id": str(run_id),
-                                "request_id": str(request.id),
-                                "worker_id": worker_id,
-                            },
-                        )
-                        await self._run_repo.update_run_status(
+                        return await self._abort_lease_lost(
                             session,
                             run_id=run_id,
-                            status="failed",
-                            error_code="LEASE_LOST",
-                            error_message="Worker lease expired and was reclaimed before commit",
-                            completed_at=utc_now(),
-                        )
-                        return ReconciliationOutcome(
-                            run_id=run_id,
+                            request_id=request.id,
                             source_id=request.source_id,
-                            status="skipped_locked",
-                            error="Lease lost before commit",
+                            worker_id=worker_id,
+                            claim_generation=claim_generation,
                         )
                     db_run = await session.get(IngestionRun, run_id)
                     assert db_run is not None
@@ -247,8 +288,14 @@ class ReconciliationService:
                         rows_received=rows_received,
                         rows_valid=rows_valid,
                         rows_invalid=rows_invalid,
+                        duplicate_id_count=duplicate_id_count,
                         missing_confirmation_threshold=self._settings.ingestion_missing_confirmation_threshold,
                         allow_empty_snapshot_deletions=self._settings.ingestion_allow_empty_snapshot_deletions,
+                        min_rows_for_drop_anomaly=self._settings.ingestion_min_rows_for_drop_anomaly,
+                        max_missing_drop_ratio=self._settings.ingestion_max_missing_drop_ratio,
+                        max_invalid_spike_ratio=self._settings.ingestion_max_invalid_spike_ratio,
+                        max_duplicate_spike_count=self._settings.ingestion_max_duplicate_spike_count,
+                        profile_version=self._settings.intelligence_target_profile_version,
                     )
                     await self._run_repo.complete_request(
                         session,
@@ -277,6 +324,8 @@ class ReconciliationService:
                 "run_id": str(run_id),
                 "source_id": str(request.source_id),
                 "worker_id": worker_id,
+                "lease_generation": claim_generation,
+                "consistency_status": raw_snapshot.consistency_status,
                 "duration_s": round(duration, 4),
                 "rows_received": summary.rows_received,
                 "rows_new": summary.rows_new,
@@ -285,6 +334,8 @@ class ReconciliationService:
                 "rows_missing": summary.rows_missing,
                 "rows_invalid": summary.rows_invalid,
                 "deactivated_count": summary.deactivated_count,
+                "anomalies_recorded": summary.anomalies_recorded,
+                "deletions_held": summary.deletions_held,
                 "outbox_events_created": summary.outbox_events_created,
             },
         )
@@ -293,6 +344,40 @@ class ReconciliationService:
             source_id=request.source_id,
             status="completed",
             summary=summary,
+        )
+
+    async def _abort_lease_lost(
+        self,
+        session: AsyncSession,
+        *,
+        run_id: uuid.UUID,
+        request_id: uuid.UUID,
+        source_id: uuid.UUID,
+        worker_id: str,
+        claim_generation: int,
+    ) -> ReconciliationOutcome:
+        logger.warning(
+            "Aborting stale reconciliation; lease generation superseded",
+            extra={
+                "run_id": str(run_id),
+                "request_id": str(request_id),
+                "worker_id": worker_id,
+                "lease_generation": claim_generation,
+            },
+        )
+        await self._run_repo.update_run_status(
+            session,
+            run_id=run_id,
+            status="failed",
+            error_code="LEASE_LOST",
+            error_message="Worker lease expired or generation was superseded before commit",
+            completed_at=utc_now(),
+        )
+        return ReconciliationOutcome(
+            run_id=run_id,
+            source_id=source_id,
+            status="skipped_locked",
+            error="Lease lost before commit",
         )
 
     async def _handle_failure(
@@ -306,6 +391,8 @@ class ReconciliationService:
         retryable: bool,
         retry_after_seconds: Optional[float],
         started_monotonic: float,
+        anomaly_type: Optional[str] = None,
+        anomaly_details: Optional[dict[str, object]] = None,
     ) -> ReconciliationOutcome:
         duration = time.monotonic() - started_monotonic
         metrics.inc_runs()
@@ -314,6 +401,19 @@ class ReconciliationService:
 
         async with self._session_factory() as session:
             async with session.begin():
+                if anomaly_type is not None:
+                    session.add(
+                        IngestionAnomaly(
+                            id=uuid.uuid4(),
+                            source_id=source_id,
+                            run_id=run_id,
+                            anomaly_type=anomaly_type,
+                            severity="critical",
+                            details=anomaly_details or {"error_message": error_message},
+                            status="open",
+                            created_at=utc_now(),
+                        )
+                    )
                 final_status = await self._run_repo.mark_request_failed_or_retry(
                     session,
                     request_id=request_id,

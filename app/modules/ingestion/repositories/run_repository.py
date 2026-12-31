@@ -59,14 +59,19 @@ class RunRepository:
                 status="pending",
                 priority=priority,
                 requested_at=now,
+                last_triggered_at=now,
+                debounce_until=target_available_at if debounce_seconds > 0 else None,
                 available_at=target_available_at,
                 attempt_count=0,
+                generation=1,
                 rerun_requested=False,
+                lease_generation=0,
             )
             session.add(req)
             await session.flush()
             return req
 
+        existing.last_triggered_at = now
         if existing.status == "running":
             # Never discard signals arriving while a worker is actively reconciling.
             existing.rerun_requested = True
@@ -79,13 +84,16 @@ class RunRepository:
         if trigger_type == "manual":
             # Manual runs execute immediately without extending debounce.
             existing.available_at = min(existing.available_at, now)
+            existing.debounce_until = None
             existing.trigger_type = "manual"
         elif trigger_type == "drive_notification":
             max_allowed = existing.requested_at + timedelta(seconds=max_debounce_seconds)
-            existing.available_at = max(
+            debounced = max(
                 existing.available_at,
                 min(target_available_at, max_allowed),
             )
+            existing.available_at = debounced
+            existing.debounce_until = debounced
         else:
             existing.available_at = min(existing.available_at, target_available_at)
         await session.flush()
@@ -129,6 +137,7 @@ class RunRepository:
         req.status = "running"
         req.locked_by = worker_id
         req.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        req.lease_generation += 1
         req.attempt_count += 1
         await session.flush()
         return req
@@ -139,6 +148,7 @@ class RunRepository:
         *,
         request_id: uuid.UUID,
         worker_id: str,
+        lease_generation: int,
         lease_seconds: int,
     ) -> bool:
         now = utc_now()
@@ -148,6 +158,7 @@ class RunRepository:
                 ReconciliationRequest.id == request_id,
                 ReconciliationRequest.status == "running",
                 ReconciliationRequest.locked_by == worker_id,
+                ReconciliationRequest.lease_generation == lease_generation,
             )
             .values(lease_expires_at=now + timedelta(seconds=lease_seconds))
         )
@@ -165,17 +176,21 @@ class RunRepository:
             return
         now = utc_now()
         if req.rerun_requested:
-            # Re-queue cleanly so edits that arrived mid-run are reconciled next.
+            # Re-queue cleanly as next generation so edits arriving mid-run are reconciled.
+            next_available = now + timedelta(seconds=rerun_debounce_seconds)
             req.status = "pending"
             req.rerun_requested = False
             req.attempt_count = 0
+            req.generation += 1
             req.requested_at = now
-            req.available_at = now + timedelta(seconds=rerun_debounce_seconds)
+            req.debounce_until = next_available if rerun_debounce_seconds > 0 else None
+            req.available_at = next_available
             req.locked_by = None
             req.lease_expires_at = None
             req.last_error = None
         else:
             req.status = "completed"
+            req.debounce_until = None
             req.locked_by = None
             req.lease_expires_at = None
             req.last_error = None
@@ -226,12 +241,14 @@ class RunRepository:
         source_id: uuid.UUID,
         request_id: Optional[uuid.UUID],
         trigger_type: str,
+        lease_generation: Optional[int] = None,
     ) -> IngestionRun:
         run = IngestionRun(
             source_id=source_id,
             request_id=request_id,
             trigger_type=trigger_type,
             status="started",
+            lease_generation=lease_generation,
             started_at=utc_now(),
         )
         session.add(run)
@@ -244,11 +261,14 @@ class RunRepository:
         *,
         run_id: uuid.UUID,
         status: str,
+        consistency_status: Optional[str] = None,
         error_code: Optional[str] = None,
         error_message: Optional[str] = None,
         completed_at: Optional[datetime] = None,
     ) -> None:
         values: dict[str, object] = {"status": status}
+        if consistency_status is not None:
+            values["consistency_status"] = consistency_status
         if error_code is not None:
             values["error_code"] = error_code[:100]
         if error_message is not None:

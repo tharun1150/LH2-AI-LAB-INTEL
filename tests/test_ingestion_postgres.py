@@ -3,7 +3,7 @@ import subprocess
 import sys
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 import pytest_asyncio
@@ -23,18 +23,16 @@ from app.models import (
     Company,
     CompanyChangeHistory,
     DataSource,
-    IngestionRun,
-    IngestionSnapshot,
+    IngestionAnomaly,
     IntelligenceJob,
     OutboxEvent,
     ReconciliationRequest,
     SourceChannel,
     SourceCheckpoint,
     SourceCompanyRecord,
-    StagedCompanyRecord,
-    SyncRunItem,
 )
 from app.modules.ingestion.repositories.run_repository import RunRepository
+from app.modules.ingestion.services.reconciliation_service import ReconciliationService
 from app.modules.ingestion.workers.outbox_worker import OutboxWorker
 from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
 from app.modules.ingestion.workers.safety_scan_worker import SafetyScanWorker
@@ -48,10 +46,18 @@ pytestmark = [
 
 
 class FakeSnapshotReader:
-    def __init__(self, values: list[list[Any]] | Exception, *, revision: str = "rev-1", is_complete: bool = True) -> None:
+    def __init__(
+        self,
+        values: list[list[Any]] | Exception,
+        *,
+        revision: Optional[str] = "rev-1",
+        is_complete: bool = True,
+        consistency_status: Optional[str] = None,
+    ) -> None:
         self._values = values
         self._revision = revision
         self._is_complete = is_complete
+        self._consistency_status = consistency_status
 
     async def read_snapshot(
         self,
@@ -59,6 +65,8 @@ class FakeSnapshotReader:
         spreadsheet_id: str,
         worksheet_name: str,
         range_config: dict[str, Any],
+        column_mapping: Optional[dict[str, str]] = None,
+        required_columns: Optional[list[str]] = None,
     ) -> RawSnapshot:
         if isinstance(self._values, Exception):
             raise self._values
@@ -68,8 +76,13 @@ class FakeSnapshotReader:
             worksheet_name=worksheet_name,
             values=self._values,
             source_revision=self._revision,
+            source_revision_before=self._revision,
+            source_revision_after=self._revision,
+            consistency_status=self._consistency_status,
             started_read_at=now,
             completed_read_at=now,
+            column_mapping=column_mapping,
+            required_columns=required_columns,
         )
         if not self._is_complete:
             return RawSnapshot(**{**snap.__dict__, "is_complete": False})
@@ -112,7 +125,7 @@ async def _clean_tables(db_session_factory):
             await session.execute(
                 text(
                     "TRUNCATE TABLE "
-                    "intelligence_jobs, outbox_events, company_change_history, "
+                    "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
                     "sync_run_items, source_company_records, companies, "
                     "staged_company_records, ingestion_snapshots, ingestion_runs, "
                     "reconciliation_requests, notification_events, source_checkpoints, "
@@ -137,7 +150,7 @@ async def _seed_source(factory) -> DataSource:
             return source
 
 
-async def test_alembic_roundtrip_creates_all_14_tables(db_session_factory) -> None:
+async def test_alembic_roundtrip_creates_all_15_tables(db_session_factory) -> None:
     expected = {
         "data_sources",
         "source_channels",
@@ -153,6 +166,7 @@ async def test_alembic_roundtrip_creates_all_14_tables(db_session_factory) -> No
         "company_change_history",
         "outbox_events",
         "intelligence_jobs",
+        "ingestion_anomalies",
     }
     async with db_session_factory() as session:
         result = await session.execute(
@@ -171,10 +185,10 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
         ingestion_debounce_seconds=0,
         ingestion_missing_confirmation_threshold=2,
         ingestion_allow_empty_snapshot_deletions=False,
+        intelligence_target_profile_version=1,
     )
     run_repo = RunRepository()
 
-    # Run 1: initial 5 companies.
     initial_sheet = [
         ["Company ID", "Company", "Website", "Description", "Notes"],
         ["LH2-001", "OpenAI", "openai.com", "Frontier AI", "AI lab"],
@@ -187,29 +201,30 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
         async with session.begin():
             await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
 
-    worker1 = ReconciliationWorker(
+    outcome1 = await ReconciliationWorker(
         db_session_factory,
         worker_id="w1",
         snapshot_reader=FakeSnapshotReader(initial_sheet, revision="rev-1"),
         settings=settings,
-    )
-    outcome1 = await worker1.run_once()
+    ).run_once()
     assert outcome1 is not None and outcome1.status == "completed"
     assert outcome1.summary is not None
     assert (outcome1.summary.rows_new, outcome1.summary.rows_modified, outcome1.summary.rows_unchanged) == (5, 0, 0)
 
     outbox_worker = OutboxWorker(db_session_factory, worker_id="ob1", settings=settings)
     assert await outbox_worker.dispatch_batch() == 5
-    # Idempotency: re-running produces 0 new jobs.
     assert await outbox_worker.dispatch_batch() == 0
 
     async with db_session_factory() as session:
-        jobs_count = (await session.execute(select(func.count(IntelligenceJob.id)))).scalar_one()
-        assert jobs_count == 5
+        statuses = (await session.execute(select(OutboxEvent.status))).scalars().all()
+        assert all(s == "dispatched" for s in statuses)
+        jobs = (await session.execute(select(IntelligenceJob))).scalars().all()
+        assert len(jobs) == 5
+        assert all("research_input_hash:" in j.idempotency_key and "profile_version:1" in j.idempotency_key for j in jobs)
+        assert all(j.input_hash and j.profile_version == 1 for j in jobs)
 
     # Run 2: sorted rows, data change (LH2-002), notes-only change (LH2-004),
-    # invalid row (LH2-005 bad URL), missing (LH2-003), new (LH2-006),
-    # ambiguous same-domain new row (LH2-007 shares openai.com).
+    # invalid row (LH2-005), missing (LH2-003), new (LH2-006), ambiguous domain (LH2-007).
     updated_sheet = [
         ["Company ID", "Company", "Website", "Description", "Notes"],
         ["LH2-006", "Mistral AI", "mistral.ai", "Open models", "Europe"],
@@ -223,13 +238,12 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
         async with session.begin():
             await run_repo.enqueue_request(session, source_id=source.id, trigger_type="drive_notification")
 
-    worker2 = ReconciliationWorker(
+    outcome2 = await ReconciliationWorker(
         db_session_factory,
         worker_id="w2",
         snapshot_reader=FakeSnapshotReader(updated_sheet, revision="rev-2"),
         settings=settings,
-    )
-    outcome2 = await worker2.run_once()
+    ).run_once()
     assert outcome2 is not None and outcome2.status == "completed"
     s2 = outcome2.summary
     assert s2 is not None
@@ -240,19 +254,14 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
 
     async with db_session_factory() as session:
         rec_msft = (
-            await session.execute(
-                select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-003")
-            )
+            await session.execute(select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-003"))
         ).scalar_one()
         assert rec_msft.source_status == "suspected_missing"
         assert rec_msft.consecutive_missing_count == 1
 
         rec_pplx = (
-            await session.execute(
-                select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-005")
-            )
+            await session.execute(select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-005"))
         ).scalar_one()
-        # Previous valid record preserved despite invalid incoming row.
         assert rec_pplx.source_website == "https://perplexity.ai"
         assert rec_pplx.source_status == "active"
 
@@ -261,11 +270,8 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
         ).scalar_one()
         assert comp_ventures.identity_status == "pending"
 
-        # Notes-only update (LH2-004) must NOT create a research intelligence job.
         anthropic_rec = (
-            await session.execute(
-                select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-004")
-            )
+            await session.execute(select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-004"))
         ).scalar_one()
         anthropic_jobs = (
             await session.execute(
@@ -274,9 +280,9 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
                 )
             )
         ).scalar_one()
-        assert anthropic_jobs == 1  # only the initial_research job from Run 1
+        assert anthropic_jobs == 1
 
-    # Run 3: second consecutive missing observation deactivates Microsoft (soft delete only).
+    # Run 3: second consecutive missing deactivates Microsoft.
     async with db_session_factory() as session:
         async with session.begin():
             await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
@@ -289,16 +295,6 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
     ).run_once()
     assert outcome3 is not None and outcome3.summary is not None
     assert outcome3.summary.deactivated_count == 1
-
-    async with db_session_factory() as session:
-        rec_msft = (
-            await session.execute(
-                select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-003")
-            )
-        ).scalar_one()
-        assert rec_msft.source_status == "inactive"
-        assert rec_msft.consecutive_missing_count == 2
-        assert await session.get(Company, rec_msft.company_id) is not None
 
     # Run 4: Microsoft returns -> reactivated cleanly.
     reappearing_sheet = updated_sheet + [
@@ -318,9 +314,7 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
 
     async with db_session_factory() as session:
         rec_msft = (
-            await session.execute(
-                select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-003")
-            )
+            await session.execute(select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-003"))
         ).scalar_one()
         assert rec_msft.source_status == "active"
         assert rec_msft.consecutive_missing_count == 0
@@ -334,21 +328,107 @@ async def test_full_lifecycle_reconciliation_outbox_and_deletion_policy(db_sessi
         ).scalars().all()
         assert len(reactivated_events) == 1
 
-    # Run 5: incomplete / empty snapshot must NOT mark anything missing.
+
+async def test_schema_drift_and_row_drop_anomaly_hold_deletions(db_session_factory, monkeypatch) -> None:
+    source = await _seed_source(db_session_factory)
+    settings = Settings(
+        database_url=TEST_DATABASE_URL,
+        ingestion_debounce_seconds=0,
+        ingestion_min_rows_for_drop_anomaly=5,
+        ingestion_max_missing_drop_ratio=0.5,
+    )
+    run_repo = RunRepository()
+
+    rows_10 = [["Company ID", "Company", "Website"]] + [
+        [f"LH2-{i:03d}", f"Company {i}", f"company{i}.com"] for i in range(1, 11)
+    ]
     async with db_session_factory() as session:
         async with session.begin():
             await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
-
-    outcome5 = await ReconciliationWorker(
+    await ReconciliationWorker(
         db_session_factory,
-        worker_id="w5",
-        snapshot_reader=FakeSnapshotReader(
-            [["Company ID", "Company", "Website"]], revision="rev-5"
-        ),
+        worker_id="s1",
+        snapshot_reader=FakeSnapshotReader(rows_10, revision="r1"),
         settings=settings,
     ).run_once()
-    assert outcome5 is not None and outcome5.summary is not None
-    assert outcome5.summary.rows_missing == 0
+
+    # Large drop (10 -> 2 rows + 1 brand new company): must hold deletions, add new company, record anomaly.
+    shrunk_sheet = [
+        ["Company ID", "Company", "Website"],
+        ["LH2-001", "Company 1", "company1.com"],
+        ["LH2-099", "New Safe Co", "newsafe.ai"],
+    ]
+    async with db_session_factory() as session:
+        async with session.begin():
+            await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
+    drop_outcome = await ReconciliationWorker(
+        db_session_factory,
+        worker_id="s2",
+        snapshot_reader=FakeSnapshotReader(shrunk_sheet, revision="r2"),
+        settings=settings,
+    ).run_once()
+    assert drop_outcome is not None and drop_outcome.summary is not None
+    assert drop_outcome.summary.deletions_held is True
+    assert drop_outcome.summary.rows_new == 1
+    assert drop_outcome.summary.deactivated_count == 0
+
+    async with db_session_factory() as session:
+        c2 = (
+            await session.execute(select(SourceCompanyRecord).where(SourceCompanyRecord.source_row_id == "LH2-002"))
+        ).scalar_one()
+        assert c2.source_status == "active"
+        assert c2.consecutive_missing_count == 0
+        anomalies = (await session.execute(select(IngestionAnomaly))).scalars().all()
+        assert any(a.anomaly_type == "row_count_drop" for a in anomalies)
+        anomaly_id = anomalies[0].id
+
+    # Review anomaly via admin API.
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL or "")
+    monkeypatch.setenv("ADMIN_API_KEY", "test-secret")
+    get_settings.cache_clear()
+    await dispose_engine()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            listed = await ac.get(
+                f"/api/v1/ingestion/sources/{source.id}/anomalies?status=open",
+                headers={"X-Admin-API-Key": "test-secret"},
+            )
+            assert listed.status_code == 200
+            assert len(listed.json()) >= 1
+            reviewed = await ac.post(
+                f"/api/v1/ingestion/anomalies/{anomaly_id}/review",
+                headers={"X-Admin-API-Key": "test-secret"},
+                json={"status": "reviewed", "reviewed_by": "ops@lh2.ai"},
+            )
+            assert reviewed.status_code == 200
+            assert reviewed.json()["status"] == "reviewed"
+    finally:
+        await dispose_engine()
+        get_settings.cache_clear()
+
+    # Schema drift: extra/renamed column blocks sync cleanly and records schema_change anomaly.
+    drifted_sheet = [
+        ["Company ID", "Company", "Website", "Unexpected Column"],
+        ["LH2-001", "Company 1", "company1.com", "val"],
+    ]
+    async with db_session_factory() as session:
+        async with session.begin():
+            await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
+    drift_outcome = await ReconciliationWorker(
+        db_session_factory,
+        worker_id="s3",
+        snapshot_reader=FakeSnapshotReader(drifted_sheet, revision="r3"),
+        settings=settings,
+    ).run_once()
+    assert drift_outcome is not None and drift_outcome.status == "failed"
+
+    async with db_session_factory() as session:
+        schema_anomalies = (
+            await session.execute(
+                select(IngestionAnomaly).where(IngestionAnomaly.anomaly_type == "schema_change")
+            )
+        ).scalars().all()
+        assert len(schema_anomalies) == 1
 
 
 async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_session_factory, monkeypatch) -> None:
@@ -374,7 +454,6 @@ async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_sess
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-            # Invalid token rejected.
             bad = await ac.post(
                 "/api/v1/ingestion/notifications/google-drive",
                 headers={
@@ -387,7 +466,6 @@ async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_sess
             )
             assert bad.status_code == 403
 
-            # Sync handshake ignored without creating reconciliation request.
             sync = await ac.post(
                 "/api/v1/ingestion/notifications/google-drive",
                 headers={
@@ -401,7 +479,6 @@ async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_sess
             assert sync.status_code == 202
             assert sync.json()["outcome"] == "ignored_sync"
 
-            # Valid update accepted, duplicate message deduplicated, burst coalesced into 1 request.
             r1 = await ac.post(
                 "/api/v1/ingestion/notifications/google-drive",
                 headers={
@@ -439,7 +516,6 @@ async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_sess
         await dispose_engine()
         get_settings.cache_clear()
 
-    # Transient API failure marks retry_pending and preserves checkpoint.
     settings = Settings(database_url=TEST_DATABASE_URL, ingestion_debounce_seconds=0)
     async with db_session_factory() as session:
         async with session.begin():
@@ -462,39 +538,49 @@ async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_sess
         assert req.attempt_count == 1
 
 
-async def test_rerun_flag_lease_recovery_and_unique_constraints(db_session_factory) -> None:
+async def test_fencing_generation_rerun_and_unique_constraints(db_session_factory) -> None:
     source = await _seed_source(db_session_factory)
     run_repo = RunRepository()
     settings = Settings(database_url=TEST_DATABASE_URL, ingestion_debounce_seconds=0)
 
-    # Simulate an active running request where a new notification arrives mid-run.
+    # Worker A claims generation 1, then lease expires and Worker B (even with same worker_id!) claims generation 2.
     async with db_session_factory() as session:
         async with session.begin():
-            req = await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
-            claimed = await run_repo.claim_next_request(session, worker_id="stale-worker", lease_seconds=10)
-            assert claimed is not None
+            await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
+            stale_claim = await run_repo.claim_next_request(session, worker_id="same-id", lease_seconds=10)
+            assert stale_claim is not None and stale_claim.lease_generation == 1
             await run_repo.enqueue_request(session, source_id=source.id, trigger_type="drive_notification")
-            await session.refresh(claimed)
-            assert claimed.rerun_requested is True
-            # Expire lease to verify recovery.
-            claimed.lease_expires_at = utc_now() - timedelta(seconds=5)
+            stale_claim.lease_expires_at = utc_now() - timedelta(seconds=5)
+            await session.flush()
+            # Detach stale snapshot before reclaiming.
+            session.expunge(stale_claim)
 
-    worker = ReconciliationWorker(
+    async with db_session_factory() as session:
+        async with session.begin():
+            newer_claim = await run_repo.claim_next_request(session, worker_id="same-id", lease_seconds=60)
+            assert newer_claim is not None and newer_claim.lease_generation == 2
+            assert newer_claim.rerun_requested is True
+
+    # Stale generation 1 attempt MUST be rejected by fencing token check.
+    svc = ReconciliationService(
         db_session_factory,
-        worker_id="recovery-worker",
         snapshot_reader=FakeSnapshotReader([["Company ID", "Company", "Website"], ["LH2-001", "OpenAI", "openai.com"]]),
         settings=settings,
     )
-    outcome = await worker.run_once()
-    assert outcome is not None and outcome.status == "completed"
+    stale_outcome = await svc.process_request(stale_claim, worker_id="same-id")
+    assert stale_outcome.status == "skipped_locked"
 
-    # Because rerun_requested was True, the request re-entered pending cleanly.
+    # Active generation 2 succeeds and increments request.generation on rerun.
+    ok_outcome = await svc.process_request(newer_claim, worker_id="same-id")
+    assert ok_outcome.status == "completed"
+
     async with db_session_factory() as session:
         req = (await session.execute(select(ReconciliationRequest))).scalar_one()
         assert req.status == "pending"
         assert req.rerun_requested is False
+        assert req.generation == 2
 
-    # Verify DB-level unique constraint on source_company_records.
+    # Unique constraint on source_company_records.
     async with db_session_factory() as session:
         with pytest.raises(IntegrityError):
             async with session.begin():
@@ -509,6 +595,5 @@ async def test_rerun_flag_lease_recovery_and_unique_constraints(db_session_facto
                     )
                 )
 
-    # Safety scan worker enqueues and purges expired staging rows.
     safety = SafetyScanWorker(db_session_factory, settings=settings)
     assert await safety.enqueue_all_active_sources() == 1

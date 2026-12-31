@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -55,6 +56,8 @@ class IngestionRun(Base):
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default="started", server_default="started"
     )
+    lease_generation: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    consistency_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )
@@ -92,7 +95,13 @@ class IngestionRun(Base):
 
 class IngestionSnapshot(Base):
     __tablename__ = "ingestion_snapshots"
-    __table_args__ = (CheckConstraint("row_count >= 0", name="row_count_non_negative"),)
+    __table_args__ = (
+        CheckConstraint("row_count >= 0", name="row_count_non_negative"),
+        CheckConstraint(
+            "consistency_status IN ('verified', 'unverified', 'changed_during_read')",
+            name="consistency_status",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -104,6 +113,11 @@ class IngestionSnapshot(Base):
         unique=True,
     )
     source_revision: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    source_revision_before: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    source_revision_after: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    consistency_status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="unverified", server_default="unverified"
+    )
     started_read_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )

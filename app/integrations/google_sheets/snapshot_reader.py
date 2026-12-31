@@ -21,6 +21,7 @@ HEADER_ALIASES: dict[str, str] = {
     "company_id": "source_row_id",
     "source_row_id": "source_row_id",
     "source row id": "source_row_id",
+    "source id": "source_row_id",
     "id": "source_row_id",
     "company": "company_name",
     "company name": "company_name",
@@ -54,6 +55,9 @@ class RawSnapshot:
     is_complete: bool
     schema_hash: str
     content_hash: str
+    source_revision_before: Optional[str] = None
+    source_revision_after: Optional[str] = None
+    consistency_status: str = "unverified"  # verified | unverified | changed_during_read
 
 
 class SnapshotReader(Protocol):
@@ -63,11 +67,22 @@ class SnapshotReader(Protocol):
         spreadsheet_id: str,
         worksheet_name: str,
         range_config: dict[str, Any],
+        column_mapping: Optional[dict[str, str]] = None,
+        required_columns: Optional[list[str]] = None,
     ) -> RawSnapshot: ...
 
 
-def normalize_header_name(header: str) -> str:
+def normalize_header_name(
+    header: str,
+    column_mapping: Optional[dict[str, str]] = None,
+) -> str:
     cleaned = re.sub(r"\s+", " ", header.strip().lower())
+    if column_mapping:
+        normalized_map = {
+            re.sub(r"\s+", " ", k.strip().lower()): v for k, v in column_mapping.items()
+        }
+        if cleaned in normalized_map:
+            return normalized_map[cleaned]
     return HEADER_ALIASES.get(cleaned, cleaned.replace(" ", "_"))
 
 
@@ -92,16 +107,22 @@ def parse_sheet_values(
     source_revision: Optional[str],
     started_read_at: datetime,
     completed_read_at: datetime,
+    source_revision_before: Optional[str] = None,
+    source_revision_after: Optional[str] = None,
+    consistency_status: Optional[str] = None,
+    column_mapping: Optional[dict[str, str]] = None,
+    required_columns: Optional[list[str]] = None,
 ) -> RawSnapshot:
-    """Validate headers and parse raw sheet values into a structured RawSnapshot."""
+    """Validate headers against schema mapping and parse raw sheet values."""
     if not values:
         raise SnapshotSchemaError(
             f"Worksheet '{worksheet_name}' in spreadsheet '{spreadsheet_id}' returned no header row"
         )
 
     raw_headers = [str(cell) if cell is not None else "" for cell in values[0]]
-    canonical_headers = tuple(normalize_header_name(h) for h in raw_headers)
-    missing_headers = [h for h in REQUIRED_CANONICAL_HEADERS if h not in canonical_headers]
+    canonical_headers = tuple(normalize_header_name(h, column_mapping) for h in raw_headers)
+    required = tuple(required_columns) if required_columns else REQUIRED_CANONICAL_HEADERS
+    missing_headers = [h for h in required if h not in canonical_headers]
     if missing_headers:
         raise SnapshotSchemaError(
             f"Missing required headers {missing_headers}; found {list(canonical_headers)}"
@@ -109,7 +130,6 @@ def parse_sheet_values(
 
     parsed_rows: list[RawSnapshotRow] = []
     for idx, row_values in enumerate(values[1:], start=2):
-        # Skip completely empty trailing/blank visual rows so cleared rows vs empty sheet stay distinct.
         if not any(str(cell).strip() for cell in row_values if cell is not None):
             continue
         raw_record: dict[str, Any] = {}
@@ -120,13 +140,28 @@ def parse_sheet_values(
             raw_record[canonical_key] = "" if cell_value is None else str(cell_value)
         parsed_rows.append(RawSnapshotRow(row_number=idx, raw_data=raw_record))
 
+    rev_before = source_revision_before if source_revision_before is not None else source_revision
+    rev_after = source_revision_after if source_revision_after is not None else source_revision
+    if consistency_status is None:
+        if rev_before and rev_after and rev_before == rev_after:
+            resolved_consistency = "verified"
+        elif rev_before and rev_after and rev_before != rev_after:
+            resolved_consistency = "changed_during_read"
+        else:
+            resolved_consistency = "unverified"
+    else:
+        resolved_consistency = consistency_status
+
     rows_tuple = tuple(parsed_rows)
     return RawSnapshot(
         spreadsheet_id=spreadsheet_id,
         worksheet_name=worksheet_name,
         headers=canonical_headers,
         rows=rows_tuple,
-        source_revision=source_revision,
+        source_revision=rev_after,
+        source_revision_before=rev_before,
+        source_revision_after=rev_after,
+        consistency_status=resolved_consistency,
         started_read_at=started_read_at,
         completed_read_at=completed_read_at,
         is_complete=True,
@@ -155,6 +190,8 @@ class GoogleSheetsSnapshotReader:
         spreadsheet_id: str,
         worksheet_name: str,
         range_config: dict[str, Any],
+        column_mapping: Optional[dict[str, str]] = None,
+        required_columns: Optional[list[str]] = None,
     ) -> RawSnapshot:
         sheets_service = self._client_factory.build_sheets_service()
         drive_service = self._client_factory.build_drive_service()
@@ -163,7 +200,6 @@ class GoogleSheetsSnapshotReader:
         quoted_tab = worksheet_name.replace("'", "''")
         full_range = f"'{quoted_tab}'!{cell_range}"
 
-        # Verify spreadsheet ID and worksheet existence before full snapshot read.
         meta = call_with_retry(
             lambda: sheets_service.spreadsheets()
             .get(
@@ -175,9 +211,7 @@ class GoogleSheetsSnapshotReader:
         )
         if meta.get("spreadsheetId") != spreadsheet_id:
             raise PermanentGoogleAPIError("Returned spreadsheetId did not match configured source")
-        titles = {
-            s.get("properties", {}).get("title") for s in meta.get("sheets", [])
-        }
+        titles = {s.get("properties", {}).get("title") for s in meta.get("sheets", [])}
         if worksheet_name not in titles:
             raise SnapshotSchemaError(
                 f"Worksheet '{worksheet_name}' not found in spreadsheet '{spreadsheet_id}'"
@@ -185,9 +219,9 @@ class GoogleSheetsSnapshotReader:
 
         for attempt in range(self._max_revision_retries):
             started_read_at = utc_now()
-            marker_before = capture_drive_revision(
+            token_before = capture_drive_revision(
                 drive_service, spreadsheet_id, max_retries=self._max_retries
-            )
+            ).token()
             response = call_with_retry(
                 lambda: sheets_service.spreadsheets()
                 .values()
@@ -200,20 +234,40 @@ class GoogleSheetsSnapshotReader:
                 .execute(),
                 max_retries=self._max_retries,
             )
-            marker_after = capture_drive_revision(
+            token_after = capture_drive_revision(
                 drive_service, spreadsheet_id, max_retries=self._max_retries
-            )
+            ).token()
             completed_read_at = utc_now()
 
-            if marker_before.token() == marker_after.token():
-                values = response.get("values", [])
+            # If Drive returned no reliable revision metadata, do NOT fabricate one; mark unverified.
+            if token_before is None or token_after is None:
                 return parse_sheet_values(
                     spreadsheet_id=spreadsheet_id,
                     worksheet_name=worksheet_name,
-                    values=values,
-                    source_revision=marker_after.token(),
+                    values=response.get("values", []),
+                    source_revision=token_after,
+                    source_revision_before=token_before,
+                    source_revision_after=token_after,
+                    consistency_status="unverified",
                     started_read_at=started_read_at,
                     completed_read_at=completed_read_at,
+                    column_mapping=column_mapping,
+                    required_columns=required_columns,
+                )
+
+            if token_before == token_after:
+                return parse_sheet_values(
+                    spreadsheet_id=spreadsheet_id,
+                    worksheet_name=worksheet_name,
+                    values=response.get("values", []),
+                    source_revision=token_after,
+                    source_revision_before=token_before,
+                    source_revision_after=token_after,
+                    consistency_status="verified",
+                    started_read_at=started_read_at,
+                    completed_read_at=completed_read_at,
+                    column_mapping=column_mapping,
+                    required_columns=required_columns,
                 )
 
             if attempt == self._max_revision_retries - 1:
@@ -229,10 +283,14 @@ class GoogleSheetsSnapshotReader:
         spreadsheet_id: str,
         worksheet_name: str,
         range_config: dict[str, Any],
+        column_mapping: Optional[dict[str, str]] = None,
+        required_columns: Optional[list[str]] = None,
     ) -> RawSnapshot:
         return await asyncio.to_thread(
             self._read_sync,
             spreadsheet_id=spreadsheet_id,
             worksheet_name=worksheet_name,
             range_config=range_config,
+            column_mapping=column_mapping,
+            required_columns=required_columns,
         )

@@ -20,7 +20,7 @@ from app.models.outbox_event import OutboxEvent
 
 logger = get_logger(__name__)
 
-# Only research-relevant outbox events create downstream intelligence jobs.
+# Only research-relevant canonical events create downstream intelligence jobs.
 EVENT_TO_JOB_TYPE: dict[str, str] = {
     "COMPANY_CREATED": "initial_research",
     "COMPANY_DATA_CHANGED": "refresh",
@@ -28,8 +28,22 @@ EVENT_TO_JOB_TYPE: dict[str, str] = {
 }
 
 
+def build_intelligence_job_key(
+    *,
+    company_id: uuid.UUID,
+    job_type: str,
+    research_input_hash: str,
+    profile_version: int,
+) -> str:
+    """Business-level idempotency key tied to company, research input, and target profile version."""
+    return (
+        f"company:{company_id}:job_type:{job_type}:"
+        f"research_input_hash:{research_input_hash}:profile_version:{profile_version}"
+    )
+
+
 class OutboxWorker:
-    """Claims pending outbox events and dispatches idempotent intelligence jobs."""
+    """Claims pending/retry outbox events and atomically dispatches idempotent intelligence jobs."""
 
     def __init__(
         self,
@@ -53,7 +67,7 @@ class OutboxWorker:
                     .where(
                         or_(
                             and_(
-                                OutboxEvent.status == "pending",
+                                OutboxEvent.status.in_(("pending", "retry")),
                                 OutboxEvent.available_at <= now,
                             ),
                             and_(
@@ -80,7 +94,18 @@ class OutboxWorker:
                         async with session.begin_nested():
                             job_type = EVENT_TO_JOB_TYPE.get(event.event_type)
                             if job_type is not None:
-                                job_key = f"job:{event.idempotency_key}"
+                                payload = event.payload or {}
+                                input_hash = payload.get("research_input_hash") or event.idempotency_key
+                                profile_version = int(
+                                    payload.get("profile_version")
+                                    or self._settings.intelligence_target_profile_version
+                                )
+                                job_key = build_intelligence_job_key(
+                                    company_id=event.aggregate_id,
+                                    job_type=job_type,
+                                    research_input_hash=input_hash,
+                                    profile_version=profile_version,
+                                )
                                 await session.execute(
                                     pg_insert(IntelligenceJob)
                                     .values(
@@ -89,6 +114,8 @@ class OutboxWorker:
                                         source_record_id=event.source_record_id,
                                         outbox_event_id=event.id,
                                         job_type=job_type,
+                                        input_hash=input_hash[:64],
+                                        profile_version=profile_version,
                                         idempotency_key=job_key,
                                         status="pending",
                                         priority=10 if job_type == "initial_research" else 5,
@@ -100,7 +127,7 @@ class OutboxWorker:
                                         index_elements=[IntelligenceJob.idempotency_key]
                                     )
                                 )
-                        event.status = "published"
+                        event.status = "dispatched"
                         event.published_at = utc_now()
                         event.locked_by = None
                         event.lease_expires_at = None
@@ -115,10 +142,10 @@ class OutboxWorker:
                                 self._settings.ingestion_backoff_base_seconds
                                 * (2 ** max(0, event.attempt_count - 1)),
                             )
-                            event.status = "pending"
+                            event.status = "retry"
                             event.available_at = utc_now() + timedelta(seconds=delay)
                         else:
-                            event.status = "failed"
+                            event.status = "dead_letter"
 
         logger.info("Outbox batch processed", extra={"count": len(events), "worker_id": self._worker_id})
         return len(events)

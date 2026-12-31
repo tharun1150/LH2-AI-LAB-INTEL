@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     ingestion_max_revision_retries: int = Field(default=3, ge=1)
     ingestion_missing_confirmation_threshold: int = Field(default=2, ge=1)
     ingestion_allow_empty_snapshot_deletions: bool = False
+    ingestion_min_rows_for_drop_anomaly: int = Field(default=10, ge=1)
+    ingestion_max_missing_drop_ratio: float = Field(default=0.30, gt=0.0, le=1.0)
+    ingestion_max_invalid_spike_ratio: float = Field(default=0.25, gt=0.0, le=1.0)
+    ingestion_max_duplicate_spike_count: int = Field(default=5, ge=1)
+    intelligence_target_profile_version: int = Field(default=1, ge=1)
     ingestion_channel_renew_before_seconds: int = Field(default=3600, ge=60)
     ingestion_channel_ttl_seconds: int = Field(default=604800, ge=300)
     ingestion_staging_retention_days: int = Field(default=14, ge=1)

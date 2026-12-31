@@ -13,14 +13,14 @@ class OutboxEvent(Base):
     __tablename__ = "outbox_events"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'processing', 'published', 'failed')",
+            "status IN ('pending', 'processing', 'dispatched', 'published', 'retry', 'dead_letter', 'failed')",
             name="status",
         ),
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
         Index(
             "idx_pending_outbox",
             "available_at",
-            postgresql_where=text("status IN ('pending', 'processing')"),
+            postgresql_where=text("status IN ('pending', 'processing', 'retry')"),
         ),
     )
 

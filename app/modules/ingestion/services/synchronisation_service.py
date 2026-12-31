@@ -9,11 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.base import utc_now
 from app.models.company import Company
 from app.models.company_change_history import CompanyChangeHistory
+from app.models.ingestion_anomaly import IngestionAnomaly
 from app.models.ingestion_run import IngestionRun, IngestionSnapshot
 from app.models.outbox_event import OutboxEvent
 from app.models.source_company_record import SourceCompanyRecord
+from app.models.spreadsheet_source import DataSource
 from app.models.sync_run_item import SyncRunItem
 from app.modules.ingestion.repositories.source_repository import SourceRepository
+from app.modules.ingestion.services.anomaly_service import evaluate_snapshot_anomalies
 from app.modules.ingestion.services.classification_service import (
     ClassifiedRow,
     classify_snapshot_in_sql,
@@ -35,6 +38,8 @@ class SyncSummary:
     rows_missing: int
     deactivated_count: int
     outbox_events_created: int
+    anomalies_recorded: int = 0
+    deletions_held: bool = False
 
 
 def _compute_changed_fields(row: ClassifiedRow, normalized: dict[str, Any]) -> list[str]:
@@ -64,13 +69,16 @@ class SynchronisationService:
         rows_received: int,
         rows_valid: int,
         rows_invalid: int,
+        duplicate_id_count: int = 0,
         missing_confirmation_threshold: int,
         allow_empty_snapshot_deletions: bool,
+        min_rows_for_drop_anomaly: int = 10,
+        max_missing_drop_ratio: float = 0.30,
+        max_invalid_spike_ratio: float = 0.25,
+        max_duplicate_spike_count: int = 5,
+        profile_version: int = 1,
     ) -> SyncSummary:
-        """Apply classification, updates, history, missing rules, outbox, and checkpoint.
-
-        Caller must execute this within an active database transaction (Transaction C).
-        """
+        """Two-decision atomic reconciliation: detect changes, verify safety, then apply."""
         now = utc_now()
 
         existing_active_count = (
@@ -82,8 +90,10 @@ class SynchronisationService:
             )
         ).scalar_one()
 
+        # Decision 1: classify against latest committed state (missing only if snapshot is complete & verified).
         include_missing = can_evaluate_deletions(
             snapshot_is_complete=snapshot.is_complete,
+            consistency_status=snapshot.consistency_status,
             snapshot_row_count=snapshot.row_count,
             existing_active_count=existing_active_count,
             allow_empty_snapshot_deletions=allow_empty_snapshot_deletions,
@@ -96,7 +106,37 @@ class SynchronisationService:
             include_missing=include_missing,
         )
 
-        # Preload known canonical domains in one query to flag ambiguous matches without auto-merging.
+        # Decision 2: evaluate snapshot-level anomalies before applying destructive missing transitions.
+        missing_candidates = sum(1 for r in classified_rows if r.classification == "missing")
+        detected_anomalies = evaluate_snapshot_anomalies(
+            existing_active_count=existing_active_count,
+            rows_received=rows_received,
+            rows_invalid=rows_invalid,
+            duplicate_id_count=duplicate_id_count,
+            missing_candidate_count=missing_candidates,
+            consistency_status=snapshot.consistency_status,
+            min_rows_for_drop_anomaly=min_rows_for_drop_anomaly,
+            max_missing_drop_ratio=max_missing_drop_ratio,
+            max_invalid_spike_ratio=max_invalid_spike_ratio,
+            max_duplicate_spike_count=max_duplicate_spike_count,
+        )
+        hold_deletions = any(a.hold_deletions for a in detected_anomalies)
+
+        for anomaly in detected_anomalies:
+            session.add(
+                IngestionAnomaly(
+                    id=uuid.uuid4(),
+                    source_id=source_id,
+                    run_id=run.id,
+                    anomaly_type=anomaly.anomaly_type,
+                    severity=anomaly.severity,
+                    details=anomaly.details,
+                    status="open",
+                    created_at=now,
+                )
+            )
+
+        # Preload known canonical domains to flag ambiguous matches without auto-merging.
         incoming_domains = {
             row.staged_normalized_data.get("domain")
             for row in classified_rows
@@ -129,7 +169,6 @@ class SynchronisationService:
             counts[row.classification] += 1
 
             if row.classification == "invalid":
-                # Invalid data never overwrites previous valid records or triggers deletions.
                 sync_items_payload.append(
                     {
                         "id": uuid.uuid4(),
@@ -149,8 +188,8 @@ class SynchronisationService:
             if row.classification == "new":
                 normalized = row.staged_normalized_data or {}
                 domain = normalized.get("domain")
-                # Never auto-merge companies purely on domain; preserve ambiguity for review.
-                identity_status = "pending" if (domain and domain in existing_domains) else "resolved"
+                ambiguous_domain = bool(domain and domain in existing_domains)
+                identity_status = "pending" if ambiguous_domain else "resolved"
                 if domain:
                     existing_domains.add(domain)
 
@@ -221,7 +260,11 @@ class SynchronisationService:
                             "source_row_id": row.source_row_id,
                             "company_name": normalized["company_name"],
                             "website": normalized["website"],
+                            "change_scope": "canonical",
+                            "ambiguous_domain_match": ambiguous_domain,
                             "identity_status": identity_status,
+                            "research_input_hash": row.staged_company_data_hash,
+                            "profile_version": profile_version,
                         },
                         "status": "pending",
                         "attempt_count": 0,
@@ -286,6 +329,9 @@ class SynchronisationService:
                                     "company_id": str(row.existing_company_id),
                                     "source_record_id": str(row.source_record_id),
                                     "source_row_id": row.source_row_id,
+                                    "change_scope": "canonical",
+                                    "research_input_hash": row.staged_company_data_hash,
+                                    "profile_version": profile_version,
                                 },
                                 "status": "pending",
                                 "attempt_count": 0,
@@ -315,6 +361,10 @@ class SynchronisationService:
                 changed_fields = _compute_changed_fields(row, normalized)
                 company_data_changed = (
                     row.staged_company_data_hash != row.existing_company_data_hash
+                )
+                website_changed = "website" in changed_fields
+                name_only_changed = (
+                    company_data_changed and not website_changed and "company_name" in changed_fields
                 )
                 was_missing = row.existing_source_status in {"suspected_missing", "inactive"}
                 old_values = {
@@ -369,6 +419,8 @@ class SynchronisationService:
                         if company_data_changed
                         else "COMPANY_METADATA_CHANGED"
                     )
+                    # Clearly distinguish source-only metadata edits from canonical changes.
+                    change_scope = "canonical" if company_data_changed else "source_only"
                     outbox_payload.append(
                         {
                             "id": uuid.uuid4(),
@@ -384,6 +436,11 @@ class SynchronisationService:
                                 "source_row_id": row.source_row_id,
                                 "changed_fields": changed_fields,
                                 "company_data_changed": company_data_changed,
+                                "website_changed": website_changed,
+                                "name_only_changed": name_only_changed,
+                                "change_scope": change_scope,
+                                "research_input_hash": row.staged_company_data_hash,
+                                "profile_version": profile_version,
                             },
                             "status": "pending",
                             "attempt_count": 0,
@@ -409,6 +466,24 @@ class SynchronisationService:
 
             if row.classification == "missing":
                 assert row.source_record_id is not None
+                if hold_deletions:
+                    # Anomaly safeguard: record missing candidate without incrementing counters or deactivating.
+                    sync_items_payload.append(
+                        {
+                            "id": uuid.uuid4(),
+                            "run_id": run.id,
+                            "source_record_id": row.source_record_id,
+                            "staged_record_id": None,
+                            "source_row_id": row.source_row_id,
+                            "classification": "missing",
+                            "changed_fields": [],
+                            "previous_hash": row.existing_company_data_hash,
+                            "incoming_hash": None,
+                            "processing_status": "skipped",
+                        }
+                    )
+                    continue
+
                 decision = evaluate_missing_observation(
                     current_status=row.existing_source_status or "active",
                     current_missing_count=row.existing_missing_count or 0,
@@ -456,6 +531,7 @@ class SynchronisationService:
                                     "company_id": str(row.existing_company_id),
                                     "source_record_id": str(row.source_record_id),
                                     "source_row_id": row.source_row_id,
+                                    "change_scope": "source_only",
                                 },
                                 "status": "pending",
                                 "attempt_count": 0,
@@ -490,6 +566,13 @@ class SynchronisationService:
             )
             outbox_events_created = len(outbox_payload)
 
+        # Record validated schema hash / timestamp on the source.
+        source_obj = await session.get(DataSource, source_id)
+        if source_obj is not None:
+            if source_obj.schema_hash is None:
+                source_obj.schema_hash = snapshot.schema_hash
+            source_obj.last_validated_schema_at = now
+
         # Advance checkpoint only inside the same committing transaction as all source updates.
         await self._source_repo.advance_checkpoint(
             session,
@@ -505,6 +588,7 @@ class SynchronisationService:
             .where(IngestionRun.id == run.id)
             .values(
                 status="completed",
+                consistency_status=snapshot.consistency_status,
                 completed_at=now,
                 rows_received=rows_received,
                 rows_valid=rows_valid,
@@ -526,4 +610,6 @@ class SynchronisationService:
             rows_missing=counts["missing"],
             deactivated_count=deactivated_count,
             outbox_events_created=outbox_events_created,
+            anomalies_recorded=len(detected_anomalies),
+            deletions_held=hold_deletions,
         )

@@ -1,5 +1,6 @@
 from app.models.company import Company
 from app.models.company_change_history import CompanyChangeHistory
+from app.models.ingestion_anomaly import IngestionAnomaly
 from app.models.ingestion_run import IngestionRun, IngestionSnapshot
 from app.models.intelligence_job import IntelligenceJob
 from app.models.notification_event import NotificationEvent
@@ -14,6 +15,7 @@ __all__ = [
     "Company",
     "CompanyChangeHistory",
     "DataSource",
+    "IngestionAnomaly",
     "IngestionRun",
     "IngestionSnapshot",
     "IntelligenceJob",

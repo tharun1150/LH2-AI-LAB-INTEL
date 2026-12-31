@@ -10,8 +10,10 @@ class DriveRevisionMarker:
     modified_time: Optional[str] = None
     head_revision_id: Optional[str] = None
 
-    def token(self) -> str:
-        """Deterministic composite change marker for before/after read comparison."""
+    def token(self) -> Optional[str]:
+        """Return a deterministic marker only when Drive provided real revision metadata."""
+        if not (self.version or self.modified_time or self.head_revision_id):
+            return None
         return "|".join(
             [
                 self.version or "",

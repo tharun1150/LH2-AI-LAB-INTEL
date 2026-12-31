@@ -18,6 +18,8 @@ from app.integrations.google_sheets.snapshot_reader import (
     RawSnapshotRow,
     parse_sheet_values,
 )
+from app.integrations.google_sheets.revision import DriveRevisionMarker
+from app.modules.ingestion.services.anomaly_service import evaluate_snapshot_anomalies
 from app.modules.ingestion.services.deletion_service import (
     can_evaluate_deletions,
     evaluate_missing_observation,
@@ -227,3 +229,51 @@ def test_deletion_protection_and_channel_tokens() -> None:
     assert verify_channel_token(token, token_hash) is True
     assert verify_channel_token("wrong-token", token_hash) is False
     assert verify_channel_token(None, token_hash) is False
+
+
+def test_unverified_revision_custom_schema_mapping_and_anomaly_thresholds() -> None:
+    assert DriveRevisionMarker().token() is None
+    assert DriveRevisionMarker(version="4", modified_time="t4").token() == "4|t4|"
+
+    assert can_evaluate_deletions(
+        snapshot_is_complete=True,
+        consistency_status="unverified",
+        snapshot_row_count=5,
+        existing_active_count=5,
+        allow_empty_snapshot_deletions=False,
+    ) is False
+
+    now = datetime.now(timezone.utc)
+    snap = parse_sheet_values(
+        spreadsheet_id="s1",
+        worksheet_name="Sheet1",
+        values=[
+            ["ID", "Organisation", "Domain", "Description"],
+            ["SRC-1", "OpenAI", "openai.com", "Research lab"],
+        ],
+        source_revision=None,
+        started_read_at=now,
+        completed_read_at=now,
+        column_mapping={
+            "ID": "source_row_id",
+            "Organisation": "company_name",
+            "Domain": "website",
+            "Description": "notes",
+        },
+        required_columns=["source_row_id", "company_name", "website"],
+    )
+    assert snap.consistency_status == "unverified"
+    assert snap.rows[0].raw_data["company_name"] == "OpenAI"
+    assert snap.rows[0].raw_data["notes"] == "Research lab"
+
+    anomalies = evaluate_snapshot_anomalies(
+        existing_active_count=100,
+        rows_received=10,
+        rows_invalid=5,
+        duplicate_id_count=6,
+        missing_candidate_count=90,
+        consistency_status="unverified",
+    )
+    types = {a.anomaly_type for a in anomalies}
+    assert {"unverified_consistency", "row_count_drop", "missing_spike", "invalid_spike", "duplicate_spike"} <= types
+    assert any(a.hold_deletions for a in anomalies)

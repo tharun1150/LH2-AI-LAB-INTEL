@@ -1,13 +1,16 @@
 import uuid
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import require_admin_api_key
+from app.database.base import utc_now
 from app.database.session import get_db_session
+from app.models.ingestion_anomaly import IngestionAnomaly
 from app.models.spreadsheet_source import DataSource
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
@@ -21,6 +24,16 @@ class RegisterSourceRequest(BaseModel):
     spreadsheet_id: str = Field(..., min_length=1, max_length=255)
     worksheet_name: str = Field(default="Sheet1", min_length=1, max_length=150)
     range: str = Field(default="A:E", min_length=1, max_length=50)
+    schema_version: int = Field(default=1, ge=1)
+    column_mapping: dict[str, str] = Field(default_factory=dict)
+    required_columns: list[str] = Field(
+        default_factory=lambda: ["source_row_id", "company_name", "website"]
+    )
+
+
+class ReviewAnomalyRequest(BaseModel):
+    status: Literal["reviewed", "resolved"]
+    reviewed_by: str = Field(..., min_length=1, max_length=150)
 
 
 @router.post("/notifications/google-drive", status_code=status.HTTP_202_ACCEPTED)
@@ -62,7 +75,7 @@ async def receive_google_drive_notification(
 async def register_data_source(
     body: RegisterSourceRequest,
     session: AsyncSession = Depends(get_db_session),
-) -> dict[str, str]:
+) -> dict[str, object]:
     source_repo = SourceRepository()
     async with session.begin():
         existing = await source_repo.get_source_by_spreadsheet_id(
@@ -79,6 +92,9 @@ async def register_data_source(
             spreadsheet_id=body.spreadsheet_id,
             worksheet_name=body.worksheet_name,
             range_config={"range": body.range},
+            schema_version=body.schema_version,
+            column_mapping=body.column_mapping,
+            required_columns=body.required_columns,
             status="active",
         )
         session.add(source)
@@ -88,6 +104,7 @@ async def register_data_source(
         "name": source.name,
         "spreadsheet_id": source.spreadsheet_id,
         "worksheet_name": source.worksheet_name,
+        "schema_version": source.schema_version,
         "status": source.status,
     }
 
@@ -100,7 +117,7 @@ async def register_data_source(
 async def trigger_manual_reconciliation(
     source_id: uuid.UUID,
     session: AsyncSession = Depends(get_db_session),
-) -> dict[str, str]:
+) -> dict[str, object]:
     source_repo = SourceRepository()
     run_repo = RunRepository()
     settings = get_settings()
@@ -120,6 +137,7 @@ async def trigger_manual_reconciliation(
         "request_id": str(req.id),
         "source_id": str(source_id),
         "status": req.status,
+        "generation": req.generation,
         "trigger_type": req.trigger_type,
     }
 
@@ -142,6 +160,8 @@ async def list_source_runs(
             "request_id": str(r.request_id) if r.request_id else None,
             "trigger_type": r.trigger_type,
             "status": r.status,
+            "lease_generation": r.lease_generation,
+            "consistency_status": r.consistency_status,
             "started_at": r.started_at.isoformat(),
             "completed_at": r.completed_at.isoformat() if r.completed_at else None,
             "rows_received": r.rows_received,
@@ -156,3 +176,65 @@ async def list_source_runs(
         }
         for r in runs
     ]
+
+
+@router.get(
+    "/sources/{source_id}/anomalies",
+    dependencies=[Depends(require_admin_api_key)],
+)
+async def list_source_anomalies(
+    source_id: uuid.UUID,
+    status_filter: Optional[Literal["open", "reviewed", "resolved"]] = Query(
+        default=None, alias="status"
+    ),
+    limit: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[dict[str, object]]:
+    stmt = (
+        select(IngestionAnomaly)
+        .where(IngestionAnomaly.source_id == source_id)
+        .order_by(IngestionAnomaly.created_at.desc())
+        .limit(limit)
+    )
+    if status_filter is not None:
+        stmt = stmt.where(IngestionAnomaly.status == status_filter)
+    anomalies = (await session.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(a.id),
+            "source_id": str(a.source_id),
+            "run_id": str(a.run_id),
+            "anomaly_type": a.anomaly_type,
+            "severity": a.severity,
+            "status": a.status,
+            "details": a.details,
+            "reviewed_by": a.reviewed_by,
+            "reviewed_at": a.reviewed_at.isoformat() if a.reviewed_at else None,
+            "created_at": a.created_at.isoformat(),
+        }
+        for a in anomalies
+    ]
+
+
+@router.post(
+    "/anomalies/{anomaly_id}/review",
+    dependencies=[Depends(require_admin_api_key)],
+)
+async def review_anomaly(
+    anomaly_id: uuid.UUID,
+    body: ReviewAnomalyRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, object]:
+    async with session.begin():
+        anomaly = await session.get(IngestionAnomaly, anomaly_id, with_for_update=True)
+        if anomaly is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Anomaly not found")
+        anomaly.status = body.status
+        anomaly.reviewed_by = body.reviewed_by
+        anomaly.reviewed_at = utc_now()
+    return {
+        "id": str(anomaly.id),
+        "status": anomaly.status,
+        "reviewed_by": anomaly.reviewed_by,
+        "reviewed_at": anomaly.reviewed_at.isoformat() if anomaly.reviewed_at else None,
+    }

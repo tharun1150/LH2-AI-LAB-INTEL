@@ -13,7 +13,7 @@ cp .env.example .env  # fill in DATABASE_URL and Google vars (never commit .env)
 
 ## Database Migrations (Alembic)
 
-Creates all 14 ingestion, reconciliation, audit, and outbox tables (including partial unique indexes, CHECK constraints, and foreign keys):
+Creates all 15 ingestion, reconciliation, anomaly, audit, and outbox tables (including partial unique indexes, CHECK constraints, and foreign keys):
 
 ```bash
 alembic upgrade head
@@ -39,6 +39,8 @@ python -m scheduler.periodic_scheduler
 - `POST /api/v1/ingestion/sources` — register a Google Sheet source (`X-Admin-API-Key` required)
 - `POST /api/v1/ingestion/sources/{source_id}/reconcile` — enqueue manual reconciliation (`X-Admin-API-Key` required)
 - `GET /api/v1/ingestion/sources/{source_id}/runs` — recent run summaries (`X-Admin-API-Key` required)
+- `GET /api/v1/ingestion/sources/{source_id}/anomalies` — open/reviewed ingestion anomalies (`X-Admin-API-Key` required)
+- `POST /api/v1/ingestion/anomalies/{anomaly_id}/review` — mark anomaly `reviewed` or `resolved` (`X-Admin-API-Key` required)
 
 ## Tests
 
