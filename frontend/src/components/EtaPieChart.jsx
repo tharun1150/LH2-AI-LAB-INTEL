@@ -11,7 +11,7 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
   const avgSec = progress?.avg_seconds_per_row;
 
   const size = 164;
-  const strokeWidth = 20;
+  const strokeWidth = 18;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
 
@@ -28,7 +28,7 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
   if (total === 0) {
     etaLabel = "No rows yet";
   } else if (remaining === 0) {
-    etaLabel = "0 min (Done)";
+    etaLabel = "0 min left";
   } else if (etaMinutes !== null && etaMinutes !== undefined) {
     etaLabel = etaMinutes < 1 ? "< 1 min left" : `~${etaMinutes} min left`;
   }
@@ -39,7 +39,7 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
         <div>
           <h2 className="card-title">Overall Progress &amp; ETA</h2>
           <p className="card-sub">
-            Total completed vs remaining rows and minutes to finish.
+            Total completed vs remaining rows and estimated minutes to finish.
           </p>
         </div>
         {latestBatch ? (
@@ -67,7 +67,7 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
                   cy={size / 2}
                   r={radius}
                   fill="none"
-                  stroke="#fdba74"
+                  stroke="#bfdbfe"
                   strokeWidth={strokeWidth}
                   strokeDasharray={`${remainingLen} ${circumference}`}
                   strokeDashoffset={remainingOffset}
@@ -80,7 +80,7 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
                   cy={size / 2}
                   r={radius}
                   fill="none"
-                  stroke="#fda4af"
+                  stroke="#ef4444"
                   strokeWidth={strokeWidth}
                   strokeDasharray={`${failedLen} ${circumference}`}
                   strokeDashoffset={failedOffset}
@@ -93,7 +93,7 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
                   cy={size / 2}
                   r={radius}
                   fill="none"
-                  stroke="#5eead4"
+                  stroke="#2563eb"
                   strokeWidth={strokeWidth}
                   strokeDasharray={`${completedLen} ${circumference}`}
                   strokeDashoffset={completedOffset}
@@ -109,23 +109,23 @@ export default function EtaPieChart({ progress, fitBreakdown, latestBatch }) {
         </div>
 
         <div className="eta-stats-grid">
-          <div className="kpi-tile teal">
+          <div className="kpi-tile navy">
             <div className="kpi-label">Done Total</div>
             <div className="kpi-value num-tabular">{completed}</div>
           </div>
-          <div className="kpi-tile peach">
+          <div className="kpi-tile sky">
             <div className="kpi-label">Still Left</div>
             <div className="kpi-value num-tabular">{remaining}</div>
           </div>
-          <div className="kpi-tile sky">
+          <div className="kpi-tile cobalt">
             <div className="kpi-label">ETA</div>
             <div className="kpi-value num-tabular">
               {remaining === 0 ? "0m" : etaMinutes != null ? `${etaMinutes}m` : "—"}
             </div>
           </div>
-          <div className="kpi-tile lavender">
+          <div className="kpi-tile slate">
             <div className="kpi-label">Speed</div>
-            <div className="kpi-value num-tabular" style={{ fontSize: "1.05rem", paddingTop: "0.2rem" }}>
+            <div className="kpi-value num-tabular" style={{ fontSize: "1.02rem", paddingTop: "0.22rem" }}>
               {throughput ? `${throughput}/min` : avgSec ? `${avgSec}s/row` : "—"}
             </div>
           </div>

@@ -15,11 +15,11 @@ export default function ChangeBarChart({ stats, window30s, tickHistory }) {
   const maxVal = Math.max(1, total, newCount, changedCount, unchangedCount, missingInvalidCount);
 
   const bars = [
-    { label: "Live Sheet", count: total, color: "#7dd3fc", pct: total > 0 ? 100 : 0 },
-    { label: "New Added", count: newCount, color: "#6ee7b7", pct: total > 0 ? Math.round((newCount / total) * 100) : 0 },
-    { label: "Changed", count: changedCount, color: "#fcd34d", pct: total > 0 ? Math.round((changedCount / total) * 100) : 0 },
-    { label: "Unchanged", count: unchangedCount, color: "#a5b4fc", pct: total > 0 ? Math.round((unchangedCount / total) * 100) : 0 },
-    { label: "Missing / Err", count: missingInvalidCount, color: "#fda4af", pct: total > 0 ? Math.round((missingInvalidCount / total) * 100) : 0 }
+    { label: "Live Sheet", count: total, color: "#1d4ed8", pct: total > 0 ? 100 : 0 },
+    { label: "New Added", count: newCount, color: "#2563eb", pct: total > 0 ? Math.round((newCount / total) * 100) : 0 },
+    { label: "Changed", count: changedCount, color: "#38bdf8", pct: total > 0 ? Math.round((changedCount / total) * 100) : 0 },
+    { label: "Unchanged", count: unchangedCount, color: "#93c5fd", pct: total > 0 ? Math.round((unchangedCount / total) * 100) : 0 },
+    { label: "Missing / Err", count: missingInvalidCount, color: missingInvalidCount > 0 ? "#ef4444" : "#cbd5e1", pct: total > 0 ? Math.round((missingInvalidCount / total) * 100) : 0 }
   ];
 
   return (
@@ -28,26 +28,26 @@ export default function ChangeBarChart({ stats, window30s, tickHistory }) {
         <div>
           <h2 className="card-title">Every 30s Window &amp; Change Graph</h2>
           <p className="card-sub">
-            Counts only what completed, arrived new, or stayed unchanged inside each 30s window.
+            Tracks completed, newly added, and unchanged rows inside each 30s window.
           </p>
         </div>
         <span className="badge synced">Last 30s</span>
       </div>
 
       <div className="kpi-mini-grid-4">
-        <div className="kpi-tile teal">
+        <div className="kpi-tile navy">
           <div className="kpi-label">Done (30s)</div>
           <div className="kpi-value num-tabular">+{done30s}</div>
         </div>
-        <div className="kpi-tile mint">
+        <div className="kpi-tile cobalt">
           <div className="kpi-label">New (30s)</div>
           <div className="kpi-value num-tabular">+{new30s}</div>
         </div>
-        <div className="kpi-tile amber">
+        <div className="kpi-tile sky">
           <div className="kpi-label">Changed (30s)</div>
           <div className="kpi-value num-tabular">+{changed30s}</div>
         </div>
-        <div className="kpi-tile lavender">
+        <div className="kpi-tile slate">
           <div className="kpi-label">Unchanged (30s)</div>
           <div className="kpi-value num-tabular">{unchanged30s}</div>
         </div>

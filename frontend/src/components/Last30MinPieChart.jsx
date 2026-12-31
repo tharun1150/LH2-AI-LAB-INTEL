@@ -10,7 +10,7 @@ export default function Last30MinPieChart({ window30m }) {
   const ratePerMin = window30m?.rate_per_min ?? 0;
 
   const size = 164;
-  const strokeWidth = 20;
+  const strokeWidth = 18;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
 
@@ -30,7 +30,7 @@ export default function Last30MinPieChart({ window30m }) {
         <div>
           <h2 className="card-title">Last 30 Min Completed</h2>
           <p className="card-sub">
-            Companies completed &amp; synced within the last 30 minutes.
+            Companies evaluated &amp; synced within the last 30 minutes.
           </p>
         </div>
         <span className="badge complete">30m Window</span>
@@ -54,7 +54,7 @@ export default function Last30MinPieChart({ window30m }) {
                   cy={size / 2}
                   r={radius}
                   fill="none"
-                  stroke="#bae6fd"
+                  stroke="#dbeafe"
                   strokeWidth={strokeWidth}
                   strokeDasharray={`${remLen} ${circumference}`}
                   strokeDashoffset={remOffset}
@@ -67,7 +67,7 @@ export default function Last30MinPieChart({ window30m }) {
                   cy={size / 2}
                   r={radius}
                   fill="none"
-                  stroke="#fda4af"
+                  stroke="#ef4444"
                   strokeWidth={strokeWidth}
                   strokeDasharray={`${failedLen} ${circumference}`}
                   strokeDashoffset={failedOffset}
@@ -80,7 +80,7 @@ export default function Last30MinPieChart({ window30m }) {
                   cy={size / 2}
                   r={radius}
                   fill="none"
-                  stroke="#34d399"
+                  stroke="#1d4ed8"
                   strokeWidth={strokeWidth}
                   strokeDasharray={`${doneLen} ${circumference}`}
                   strokeDashoffset={doneOffset}
@@ -96,7 +96,7 @@ export default function Last30MinPieChart({ window30m }) {
         </div>
 
         <div className="eta-stats-grid">
-          <div className="kpi-tile mint">
+          <div className="kpi-tile navy">
             <div className="kpi-label">Done (30m)</div>
             <div className="kpi-value num-tabular">{done30m}</div>
           </div>
@@ -104,11 +104,11 @@ export default function Last30MinPieChart({ window30m }) {
             <div className="kpi-label">Still Left</div>
             <div className="kpi-value num-tabular">{remaining}</div>
           </div>
-          <div className="kpi-tile lavender">
+          <div className="kpi-tile cobalt">
             <div className="kpi-label">New (30m)</div>
             <div className="kpi-value num-tabular">{new30m}</div>
           </div>
-          <div className="kpi-tile amber">
+          <div className="kpi-tile slate">
             <div className="kpi-label">Rate / Min</div>
             <div className="kpi-value num-tabular">{ratePerMin}</div>
           </div>

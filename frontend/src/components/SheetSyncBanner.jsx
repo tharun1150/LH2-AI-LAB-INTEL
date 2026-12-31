@@ -143,7 +143,7 @@ export default function SheetSyncBanner({
         {!reconcileActive && (pendingCount > 0 || hasChanges) ? (
           <button
             type="button"
-            className="btn btn-start-mint"
+            className="btn btn-primary"
             disabled={startingRun}
             onClick={onStartDetected}
           >

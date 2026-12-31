@@ -433,10 +433,13 @@ export default function App() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div>
-          <h1 className="brand-title">LH2 AI Lab Intel</h1>
-          <div className="brand-sub">
-            Google Sheets Sync &rarr; Multi-Signal Collection &rarr; Postgres &rarr; LLM Fit &amp; Side-by-Side Output
+        <div className="brand-row">
+          <div className="brand-mark" aria-hidden="true">LH2</div>
+          <div>
+            <h1 className="brand-title">LH2 AI Lab Intel</h1>
+            <div className="brand-sub">
+              Google Sheets Sync &rarr; Multi-Signal Collection &rarr; Postgres &rarr; LLM Fit &amp; Side-by-Side Output
+            </div>
           </div>
         </div>
         <div className="topbar-links">
