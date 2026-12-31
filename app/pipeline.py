@@ -22,7 +22,7 @@ from app.core.target_profile import (
     get_target_profile,
     load_company_requirements,
 )
-from app.database.base import utc_now
+from app.database.base import sanitize_pg_json, sanitize_pg_text, utc_now
 from app.database.session import dispose_engine, get_session_factory
 from app.enrich.browser import (
     BrowserVerificationResult,
@@ -614,7 +614,7 @@ class IntelligenceWorker:
 
         # Stage 1: Collect 3 independent signals, record signal_tasks, normalize, validate quality.
         if evidence_snapshot is None:
-            evidence_snapshot = await self._evidence_fetcher(company_name, website)
+            evidence_snapshot = sanitize_pg_json(await self._evidence_fetcher(company_name, website))
             async with self._session_factory() as session:
                 async with session.begin():
                     job = await self._owns_job(session, job_id, claim_generation)
@@ -921,7 +921,7 @@ class IntelligenceWorker:
                     job.provider_name = llm_result.provider_name
                     job.provider_model = llm_result.provider_model
                     job.provider_request_id = llm_result.provider_request_id
-                    job.llm_raw_response = raw_response
+                    job.llm_raw_response = sanitize_pg_json(raw_response)
         else:
             llm_provider = self._judge.provider_name
             llm_model = self._judge.provider_model
@@ -1416,11 +1416,11 @@ class IntelligenceWorker:
                     rr.completed_at = evaluated_at
 
                 if raw_response is not None:
-                    job.llm_raw_response = raw_response
+                    job.llm_raw_response = sanitize_pg_json(raw_response)
                     job.response_received_at = evaluated_at
                 job.provider_name = llm_provider
                 job.provider_model = llm_model
-                job.verdict = verdict_dict
+                job.verdict = sanitize_pg_json(verdict_dict)
                 job.execution_stage = "result_persisted"
                 job.result_persisted_at = evaluated_at
                 job.status = "completed"
@@ -1616,160 +1616,190 @@ class IntelligenceWorker:
                 )
                 return None
 
-            if ctx["evidence_snapshot"] is None:
-                async with collect_sem:
-                    if use_default_fetcher:
-                        snap = await default_signal_collector(
-                            ctx["company_name"],
-                            ctx["website"],
-                            cache=cache,
-                            domain_limiter=domain_limiter,
-                            adaptive_limiter=adaptive_limiter,
-                            browser_pool=browser_pool,
-                            topic_keywords=ctx["profile"].custom_keywords,
-                            requirements_path=self._settings.company_requirements_path,
+            try:
+                if ctx["evidence_snapshot"] is None:
+                    async with collect_sem:
+                        if use_default_fetcher:
+                            snap = await default_signal_collector(
+                                ctx["company_name"],
+                                ctx["website"],
+                                cache=cache,
+                                domain_limiter=domain_limiter,
+                                adaptive_limiter=adaptive_limiter,
+                                browser_pool=browser_pool,
+                                topic_keywords=ctx["profile"].custom_keywords,
+                                requirements_path=self._settings.company_requirements_path,
+                            )
+                        else:
+                            snap = await self._evidence_fetcher(ctx["company_name"], ctx["website"])
+                    ctx["evidence_snapshot"] = sanitize_pg_json(snap)
+                    async with self._session_factory() as session:
+                        async with session.begin():
+                            job = await self._owns_job(session, job_id, claim_gen)
+                            if job is None:
+                                return None
+                            job.evidence_snapshot = ctx["evidence_snapshot"]
+                            job.execution_stage = "evidence_collected"
+
+                report = normalize_and_validate_evidence(
+                    company_name=ctx["company_name"],
+                    website=ctx["website"],
+                    evidence_snapshot=ctx["evidence_snapshot"],
+                    profile=ctx["profile"],
+                )
+                now = utc_now()
+                http_block = ctx["evidence_snapshot"].get("http") or {}
+                news_list = ctx["evidence_snapshot"].get("news") or []
+                news_meta = ctx["evidence_snapshot"].get("news_meta") or {}
+                browser_block = ctx["evidence_snapshot"].get("browser") or {}
+                ev_map: dict[str, tuple[uuid.UUID, str, str]] = {}
+                pkg_items: list[dict[str, Any]] = []
+
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        rr = await session.get(ResearchRun, ctx["research_run_id"])
+                        if rr is not None:
+                            rr.browser_verified = report.browser_verified
+                        http_st = str(http_block.get("status") or ("completed" if http_block.get("pages") else "failed"))
+                        br_st = str(browser_block.get("status") or ("completed" if report.browser_verified else "failed"))
+                        nw_st = str(news_meta.get("status") or "completed")
+                        session.add_all(
+                            [
+                                SignalTask(
+                                    id=uuid.uuid4(),
+                                    research_run_id=ctx["research_run_id"],
+                                    signal_key="official_website",
+                                    collection_method="httpx",
+                                    status=http_st if http_st in {"completed", "failed"} else "completed",
+                                    attempt_count=1,
+                                    items_collected=len(http_block.get("pages") or []),
+                                    error_message=http_block.get("error"),
+                                    started_at=now,
+                                    completed_at=now,
+                                ),
+                                SignalTask(
+                                    id=uuid.uuid4(),
+                                    research_run_id=ctx["research_run_id"],
+                                    signal_key="external_market",
+                                    collection_method="rss",
+                                    status=nw_st if nw_st in {"completed", "failed"} else "completed",
+                                    attempt_count=1,
+                                    items_collected=len(news_list),
+                                    error_message=news_meta.get("error"),
+                                    started_at=now,
+                                    completed_at=now,
+                                ),
+                                SignalTask(
+                                    id=uuid.uuid4(),
+                                    research_run_id=ctx["research_run_id"],
+                                    signal_key="browser_verification",
+                                    collection_method="playwright",
+                                    status=br_st if br_st in {"completed", "failed"} else "completed",
+                                    attempt_count=1,
+                                    items_collected=1 if report.browser_verified else 0,
+                                    error_message=browser_block.get("error"),
+                                    metadata_json={"depth": browser_block.get("depth", "lightweight")},
+                                    started_at=now,
+                                    completed_at=now,
+                                ),
+                            ]
                         )
-                    else:
-                        snap = await self._evidence_fetcher(ctx["company_name"], ctx["website"])
-                ctx["evidence_snapshot"] = snap
+                        for idx, rec in enumerate(report.records, start=1):
+                            ev_id = uuid.uuid4()
+                            ref = f"EV-{idx:03d}"
+                            await session.execute(
+                                pg_insert(EvidenceRecord)
+                                .values(
+                                    id=ev_id,
+                                    research_run_id=ctx["research_run_id"],
+                                    source_url=rec.source_url,
+                                    canonical_url=rec.canonical_url,
+                                    source_domain=rec.source_domain,
+                                    publisher_name=rec.publisher_name,
+                                    origin_group=rec.origin_group,
+                                    page_title=rec.page_title,
+                                    source_type=rec.source_type,
+                                    collection_method=rec.collection_method,
+                                    signal_type=rec.signal_type,
+                                    normalized_claim=rec.normalized_claim,
+                                    source_excerpt=rec.source_excerpt,
+                                    raw_content_reference=rec.raw_content_reference,
+                                    content_hash=rec.content_hash,
+                                    is_independent=rec.is_independent,
+                                    relevance_score=rec.relevance_score,
+                                    verification_status=rec.verification_status,
+                                    criterion_tags=rec.criterion_tags,
+                                    quality_flags=rec.quality_flags,
+                                    published_at=rec.published_at,
+                                    collected_at=now,
+                                )
+                                .on_conflict_do_nothing(
+                                    index_elements=[EvidenceRecord.research_run_id, EvidenceRecord.content_hash]
+                                )
+                            )
+                            stored = (
+                                await session.execute(
+                                    select(EvidenceRecord.id).where(
+                                        EvidenceRecord.research_run_id == ctx["research_run_id"],
+                                        EvidenceRecord.content_hash == rec.content_hash,
+                                    )
+                                )
+                            ).scalar_one()
+                            ev_map[ref] = (stored, rec.source_url, rec.normalized_claim)
+                            pkg_items.append(
+                                {
+                                    "evidence_id": ref,
+                                    "source_type": rec.source_type,
+                                    "collection_method": rec.collection_method,
+                                    "publisher": rec.publisher_name,
+                                    "source_url": rec.source_url,
+                                    "is_independent": rec.is_independent,
+                                    "verification_status": rec.verification_status,
+                                    "criterion_tags": rec.criterion_tags,
+                                    "claim": rec.normalized_claim,
+                                }
+                            )
+
+                ctx["quality_report"] = report
+                ctx["ev_ref_to_db"] = ev_map
+                ctx["evidence_package"] = {
+                    "browser_verified": report.browser_verified,
+                    "independent_origin_count": report.independent_origin_count,
+                    "criteria_covered": list(report.criteria_covered),
+                    "has_conflicts": report.has_conflicts,
+                    "quality_flags": list(report.quality_flags),
+                    "evidence": pkg_items,
+                }
+                return ctx
+            except Exception as exc:
+                err_msg = sanitize_pg_text(f"Preparation failed: {exc}")[:4000]
+                logger.warning(
+                    "Company signal preparation failed; isolating failure",
+                    extra={"source_row_id": ctx["source_row_id"], "error": err_msg},
+                )
                 async with self._session_factory() as session:
                     async with session.begin():
                         job = await self._owns_job(session, job_id, claim_gen)
-                        if job is None:
-                            return None
-                        job.evidence_snapshot = snap
-                        job.execution_stage = "evidence_collected"
-
-            report = normalize_and_validate_evidence(
-                company_name=ctx["company_name"],
-                website=ctx["website"],
-                evidence_snapshot=ctx["evidence_snapshot"],
-                profile=ctx["profile"],
-            )
-            now = utc_now()
-            http_block = ctx["evidence_snapshot"].get("http") or {}
-            news_list = ctx["evidence_snapshot"].get("news") or []
-            news_meta = ctx["evidence_snapshot"].get("news_meta") or {}
-            browser_block = ctx["evidence_snapshot"].get("browser") or {}
-            ev_map: dict[str, tuple[uuid.UUID, str, str]] = {}
-            pkg_items: list[dict[str, Any]] = []
-
-            async with self._session_factory() as session:
-                async with session.begin():
-                    rr = await session.get(ResearchRun, ctx["research_run_id"])
-                    if rr is not None:
-                        rr.browser_verified = report.browser_verified
-                    http_st = str(http_block.get("status") or ("completed" if http_block.get("pages") else "failed"))
-                    br_st = str(browser_block.get("status") or ("completed" if report.browser_verified else "failed"))
-                    nw_st = str(news_meta.get("status") or "completed")
-                    session.add_all(
-                        [
-                            SignalTask(
-                                id=uuid.uuid4(),
-                                research_run_id=ctx["research_run_id"],
-                                signal_key="official_website",
-                                collection_method="httpx",
-                                status=http_st if http_st in {"completed", "failed"} else "completed",
-                                attempt_count=1,
-                                items_collected=len(http_block.get("pages") or []),
-                                error_message=http_block.get("error"),
-                                started_at=now,
-                                completed_at=now,
-                            ),
-                            SignalTask(
-                                id=uuid.uuid4(),
-                                research_run_id=ctx["research_run_id"],
-                                signal_key="external_market",
-                                collection_method="rss",
-                                status=nw_st if nw_st in {"completed", "failed"} else "completed",
-                                attempt_count=1,
-                                items_collected=len(news_list),
-                                error_message=news_meta.get("error"),
-                                started_at=now,
-                                completed_at=now,
-                            ),
-                            SignalTask(
-                                id=uuid.uuid4(),
-                                research_run_id=ctx["research_run_id"],
-                                signal_key="browser_verification",
-                                collection_method="playwright",
-                                status=br_st if br_st in {"completed", "failed"} else "completed",
-                                attempt_count=1,
-                                items_collected=1 if report.browser_verified else 0,
-                                error_message=browser_block.get("error"),
-                                metadata_json={"depth": browser_block.get("depth", "lightweight")},
-                                started_at=now,
-                                completed_at=now,
-                            ),
-                        ]
+                        if job is not None:
+                            job.status = "failed"
+                            job.last_error = err_msg
+                            job.locked_by = None
+                            job.lease_expires_at = None
+                        rr = await session.get(ResearchRun, ctx["research_run_id"])
+                        if rr is not None:
+                            rr.status = "failed"
+                            rr.completed_at = utc_now()
+                            rr.failure_reason = err_msg
+                outcomes.append(
+                    JobExecutionOutcome(
+                        job_id=job_id,
+                        source_row_id=ctx["source_row_id"],
+                        status="failed",
+                        error=err_msg,
+                        research_run_id=ctx["research_run_id"],
                     )
-                    for idx, rec in enumerate(report.records, start=1):
-                        ev_id = uuid.uuid4()
-                        ref = f"EV-{idx:03d}"
-                        await session.execute(
-                            pg_insert(EvidenceRecord)
-                            .values(
-                                id=ev_id,
-                                research_run_id=ctx["research_run_id"],
-                                source_url=rec.source_url,
-                                canonical_url=rec.canonical_url,
-                                source_domain=rec.source_domain,
-                                publisher_name=rec.publisher_name,
-                                origin_group=rec.origin_group,
-                                page_title=rec.page_title,
-                                source_type=rec.source_type,
-                                collection_method=rec.collection_method,
-                                signal_type=rec.signal_type,
-                                normalized_claim=rec.normalized_claim,
-                                source_excerpt=rec.source_excerpt,
-                                raw_content_reference=rec.raw_content_reference,
-                                content_hash=rec.content_hash,
-                                is_independent=rec.is_independent,
-                                relevance_score=rec.relevance_score,
-                                verification_status=rec.verification_status,
-                                criterion_tags=rec.criterion_tags,
-                                quality_flags=rec.quality_flags,
-                                published_at=rec.published_at,
-                                collected_at=now,
-                            )
-                            .on_conflict_do_nothing(
-                                index_elements=[EvidenceRecord.research_run_id, EvidenceRecord.content_hash]
-                            )
-                        )
-                        stored = (
-                            await session.execute(
-                                select(EvidenceRecord.id).where(
-                                    EvidenceRecord.research_run_id == ctx["research_run_id"],
-                                    EvidenceRecord.content_hash == rec.content_hash,
-                                )
-                            )
-                        ).scalar_one()
-                        ev_map[ref] = (stored, rec.source_url, rec.normalized_claim)
-                        pkg_items.append(
-                            {
-                                "evidence_id": ref,
-                                "source_type": rec.source_type,
-                                "collection_method": rec.collection_method,
-                                "publisher": rec.publisher_name,
-                                "source_url": rec.source_url,
-                                "is_independent": rec.is_independent,
-                                "verification_status": rec.verification_status,
-                                "criterion_tags": rec.criterion_tags,
-                                "claim": rec.normalized_claim,
-                            }
-                        )
-
-            ctx["quality_report"] = report
-            ctx["ev_ref_to_db"] = ev_map
-            ctx["evidence_package"] = {
-                "browser_verified": report.browser_verified,
-                "independent_origin_count": report.independent_origin_count,
-                "criteria_covered": list(report.criteria_covered),
-                "has_conflicts": report.has_conflicts,
-                "quality_flags": list(report.quality_flags),
-                "evidence": pkg_items,
-            }
-            return ctx
+                )
+                return None
 
         batch_size = max(1, self._settings.intelligence_llm_batch_size)
         llm_sem = asyncio.Semaphore(max(1, self._settings.intelligence_llm_max_concurrency))

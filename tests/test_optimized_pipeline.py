@@ -783,3 +783,13 @@ async def test_ewma_latency_routing_prefers_fast_providers_and_keeps_slow_as_bac
         company_name="Acme", website="https://acme.ai", evidence_package={}, profile_version=1
     )
     assert res.provider_name == "openrouter"
+
+
+def test_sanitize_pg_json_strips_nul_bytes_and_lone_surrogates() -> None:
+    from app.database.base import sanitize_pg_json, sanitize_pg_text
+
+    assert sanitize_pg_text("hello\x00world\ud800!") == "helloworld!"
+    dirty = {"http": {"pages": [{"text": "Databricks\x00 saw 30\u201340%"}]}}
+    cleaned = sanitize_pg_json(dirty)
+    assert "\x00" not in str(cleaned)
+    assert "Databricks saw 30\u201340%" == cleaned["http"]["pages"][0]["text"]

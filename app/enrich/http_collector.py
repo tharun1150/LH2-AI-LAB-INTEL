@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from app.database.base import sanitize_pg_text
 from app.enrich.collector_runtime import (
     AdaptiveConcurrencyController,
     CachedHttpPage,
@@ -67,7 +68,11 @@ def parse_html_with_bs4(html: str, *, base_url: str, max_chars: int = 4000) -> t
 
     body = soup.find("main") or soup.body or soup
     text = re.sub(r"\s+", " ", body.get_text(" ", strip=True)).strip()
-    return title[:500], canonical, text[:max_chars]
+    return (
+        sanitize_pg_text(title[:500]),
+        sanitize_pg_text(canonical),
+        sanitize_pg_text(text[:max_chars]),
+    )
 
 
 async def collect_official_website_http(

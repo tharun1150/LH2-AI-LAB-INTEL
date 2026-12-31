@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import urljoin, urlsplit
 
+from app.database.base import sanitize_pg_text
 from app.enrich.collector_runtime import domain_of_url
 
 _DEEP_LINK_TOKENS = ("/products", "/product", "/solutions", "/enterprise", "/platform", "/about")
@@ -160,9 +161,9 @@ class SharedBrowserPool:
                     )
                 return BrowserVerificationResult(
                     requested_url=target_url,
-                    final_url=final_url,
-                    title=title[:500],
-                    text_excerpt=collapsed[:max_chars],
+                    final_url=sanitize_pg_text(final_url),
+                    title=sanitize_pg_text(title[:500]),
+                    text_excerpt=sanitize_pg_text(collapsed[:max_chars]),
                     status="completed",
                     collection_method="playwright",
                     depth=depth,
@@ -176,7 +177,7 @@ class SharedBrowserPool:
                     status="failed",
                     collection_method="playwright",
                     depth="lightweight",
-                    error=f"{exc.__class__.__name__}: {exc}"[:500],
+                    error=sanitize_pg_text(f"{exc.__class__.__name__}: {exc}"[:500]),
                 )
 
 
@@ -184,7 +185,7 @@ async def run_browser_verification(
     url: str,
     *,
     max_chars: int = 4000,
-    timeout_ms: int = 20000,
+    timeout_ms: int = 15000,
     pool: Optional[SharedBrowserPool] = None,
     deep_if_thin: bool = True,
     force_deep: bool = False,
