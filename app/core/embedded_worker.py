@@ -14,6 +14,13 @@ from app.services.sheet_probe import ensure_active_sources
 
 logger = get_logger(__name__)
 
+_RECONCILE_MAX_ITEMS = 20
+_RECONCILE_MAX_SECONDS = 120.0
+_OUTBOX_BATCH_SIZE = 50
+_OUTBOX_MAX_BATCHES = 20
+_RETRY_SYNC_LIMIT = 25
+_INTEL_MAX_SECONDS = 300.0
+
 
 class EmbeddedPipelineCoordinator:
     """In-process background worker coordinator for single-container hosts (e.g. Render).
@@ -124,17 +131,18 @@ class EmbeddedPipelineCoordinator:
                 await SafetyScanWorker(session_factory, settings=settings).enqueue_all_active_sources()
                 self._last_safety_scan_monotonic = now_mono
 
-            reconcile_count = await ReconciliationWorker(
+            reconcile_outcomes = await ReconciliationWorker(
                 session_factory,
                 worker_id="embedded-reconcile",
                 settings=settings,
-            ).drain(max_items=20, max_seconds=120.0)
+            ).drain(max_items=_RECONCILE_MAX_ITEMS, max_seconds=_RECONCILE_MAX_SECONDS)
+            reconcile_count = len(reconcile_outcomes)
 
             outbox_count = await OutboxWorker(
                 session_factory,
                 worker_id="embedded-outbox",
                 settings=settings,
-            ).drain(batch_size=50, max_batches=20)
+            ).drain(batch_size=_OUTBOX_BATCH_SIZE, max_batches=_OUTBOX_MAX_BATCHES)
 
             intel_completed = 0
             retried_syncs = 0
@@ -144,10 +152,10 @@ class EmbeddedPipelineCoordinator:
                     worker_id="embedded-intel",
                     settings=settings,
                 )
-                retried_syncs = await intel.retry_failed_sheet_syncs(limit=25)
+                retried_syncs = await intel.retry_failed_sheet_syncs(limit=_RETRY_SYNC_LIMIT)
                 outcomes = await intel.run_batch(
                     max_jobs=settings.embedded_worker_max_jobs_per_cycle,
-                    max_seconds=300.0,
+                    max_seconds=_INTEL_MAX_SECONDS,
                 )
                 intel_completed = len(outcomes)
 
@@ -179,13 +187,14 @@ class EmbeddedPipelineCoordinator:
             try:
                 summary = await self.run_once_cycle(session_factory, settings)
                 has_more = (
-                    summary["reconciled"] > 0
-                    or summary["outbox"] > 0
+                    summary["reconciled"] >= _RECONCILE_MAX_ITEMS
+                    or summary["outbox"] >= (_OUTBOX_BATCH_SIZE * _OUTBOX_MAX_BATCHES)
+                    or summary["retried_syncs"] >= _RETRY_SYNC_LIMIT
                     or summary["intelligence_processed"]
                     >= settings.embedded_worker_max_jobs_per_cycle
                 )
                 if has_more:
-                    # Drain follow-up chunks right away while work remains.
+                    # Drain follow-up chunks right away while a stage hit its cycle cap.
                     continue
             except Exception as exc:
                 logger.exception(

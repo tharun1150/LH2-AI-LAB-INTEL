@@ -1166,3 +1166,94 @@ async def test_embedded_coordinator_starts_wakes_and_stops(monkeypatch) -> None:
     finally:
         await coord.stop()
         assert coord.is_running() is False
+
+
+@pytest.mark.asyncio
+async def test_embedded_coordinator_real_cycle_handles_list_reconcile_outcomes(monkeypatch) -> None:
+    """Regression test: ReconciliationWorker.drain returns list[ReconciliationOutcome], not int."""
+    import app.core.embedded_worker as ew
+    from app.modules.ingestion.services.reconciliation_service import ReconciliationOutcome
+
+    async def _fake_ensure(session_factory, settings):
+        return []
+
+    class _FakeSafetyScan:
+        def __init__(self, session_factory, *, settings=None) -> None:
+            pass
+
+        async def enqueue_all_active_sources(self) -> int:
+            return 1
+
+    class _FakeReconciler:
+        def __init__(self, session_factory, *, worker_id=None, settings=None) -> None:
+            pass
+
+        async def drain(self, *, max_items=20, max_seconds=120.0):
+            return [
+                ReconciliationOutcome(
+                    run_id=uuid.uuid4(),
+                    source_id=uuid.uuid4(),
+                    status="completed",
+                )
+            ]
+
+    class _FakeOutbox:
+        def __init__(self, session_factory, *, worker_id=None, settings=None) -> None:
+            pass
+
+        async def drain(self, *, batch_size=50, max_batches=20) -> int:
+            return 2
+
+    class _FakeIntel:
+        def __init__(self, session_factory, *, worker_id=None, settings=None) -> None:
+            pass
+
+        async def retry_failed_sheet_syncs(self, *, limit=25) -> int:
+            return 1
+
+        async def run_batch(self, *, max_jobs=15, max_seconds=300.0):
+            return [MagicMock(status="completed"), MagicMock(status="completed"), MagicMock(status="completed")]
+
+    monkeypatch.setattr(ew, "ensure_active_sources", _fake_ensure)
+    monkeypatch.setattr(ew, "SafetyScanWorker", _FakeSafetyScan)
+    monkeypatch.setattr(ew, "ReconciliationWorker", _FakeReconciler)
+    monkeypatch.setattr(ew, "OutboxWorker", _FakeOutbox)
+    monkeypatch.setattr(ew, "IntelligenceWorker", _FakeIntel)
+
+    coord = ew.EmbeddedPipelineCoordinator()
+    errors: list[BaseException] = []
+    loop_passed = asyncio.Event()
+    real_run_once = ew.EmbeddedPipelineCoordinator.run_once_cycle
+
+    async def _spied_cycle(self, session_factory, settings, *, force_safety_scan=False):
+        try:
+            res = await real_run_once(self, session_factory, settings, force_safety_scan=force_safety_scan)
+            assert res == {
+                "reconciled": 1,
+                "outbox": 2,
+                "retried_syncs": 1,
+                "intelligence_processed": 3,
+            }
+            return res
+        finally:
+            loop_passed.set()
+
+    def _capture_exc(msg, *args, **kwargs):
+        errors.append(RuntimeError(str(msg)))
+
+    monkeypatch.setattr(ew.logger, "exception", _capture_exc)
+    monkeypatch.setattr(ew.EmbeddedPipelineCoordinator, "run_once_cycle", _spied_cycle)
+
+    cfg = Settings(
+        _env_file=None,
+        enable_embedded_workers=True,
+        embedded_worker_poll_seconds=60.0,
+        gemini_api_key="test-key",
+    )
+    await coord.start(object(), cfg)
+    try:
+        await asyncio.wait_for(loop_passed.wait(), timeout=4.0)
+        await asyncio.sleep(0.05)  # allow _run_loop lines after run_once_cycle to complete
+        assert errors == []
+    finally:
+        await coord.stop()
