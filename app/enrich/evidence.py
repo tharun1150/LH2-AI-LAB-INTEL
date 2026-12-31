@@ -89,9 +89,16 @@ def _match_criteria(text: str, profile: TargetProfile) -> tuple[list[str], float
             matched_tags.append(criterion.key)
             total_hits += hits
 
+    custom_hits = sum(1 for kw in profile.custom_keywords if kw in lower)
+    if custom_hits >= 2 or (custom_hits >= 1 and not matched_tags):
+        matched_tags.append("custom_requirements")
+        total_hits += custom_hits
+
     if not profile.criteria:
         return [], 0.0
-    coverage_ratio = len(matched_tags) / len(profile.criteria)
+    coverage_ratio = len([t for t in matched_tags if t != "custom_requirements"]) / len(profile.criteria)
+    if custom_hits >= 2 and coverage_ratio < 0.25:
+        coverage_ratio = 0.25
     keyword_bonus = min(0.3, total_hits * 0.05)
     score = round(min(1.0, coverage_ratio * 0.7 + keyword_bonus), 3)
     return matched_tags, score

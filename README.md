@@ -45,8 +45,8 @@ flowchart TD
 
 ## Target Profile Definition (Configurable)
 
-Defined in [app/core/target_profile.py](app/core/target_profile.py) (`profile_version = 1`) and persisted immutably in `target_profiles` / `target_profile_versions`.
-> Note: This is a **configurable example profile** — not a hardcoded assumption about LH2's internal policy.
+Defined in [company_requirements.txt](company_requirements.txt) (plain-text editable requirements) and [app/core/target_profile.py](app/core/target_profile.py) (`profile_version = 1`), and persisted immutably in `target_profiles` / `target_profile_versions`.
+> Note: Edit [company_requirements.txt](company_requirements.txt) directly with your own criteria — both evidence matching and the Gemini prompt pick it up automatically without modifying Python code.
 
 - **Name:** B2B Enterprise AI & Frontier Labs
 - **Criteria & weights (total 100%):**

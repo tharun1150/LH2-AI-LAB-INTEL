@@ -161,6 +161,7 @@ class IntelligenceWorker:
             model=self._settings.gemini_model,
             timeout_seconds=self._settings.gemini_api_timeout_seconds,
             max_evidence_chars=self._settings.intelligence_max_evidence_chars,
+            requirements_path=self._settings.company_requirements_path,
         )
         self._evidence_fetcher = evidence_fetcher or default_signal_collector
         if sheet_writer is not None:
@@ -288,7 +289,10 @@ class IntelligenceWorker:
                 raw_response = job.llm_raw_response
                 execution_stage = job.execution_stage
 
-                profile = get_target_profile(profile_version)
+                profile = get_target_profile(
+                    profile_version,
+                    requirements_path=self._settings.company_requirements_path,
+                )
                 await ensure_target_profile_persisted(session, profile)
 
                 research_run = ResearchRun(
@@ -345,7 +349,10 @@ class IntelligenceWorker:
                     job.evidence_snapshot = evidence_snapshot
                     job.execution_stage = "evidence_collected"
 
-        profile = get_target_profile(profile_version)
+        profile = get_target_profile(
+            profile_version,
+            requirements_path=self._settings.company_requirements_path,
+        )
         quality_report = normalize_and_validate_evidence(
             company_name=company_name,
             website=website,

@@ -1,0 +1,17 @@
+# ==============================================================================
+# Company Intelligence Agent — Target Requirements File
+# ==============================================================================
+# Edit this plain-text file with YOUR company requirements before running.
+# Lines starting with "#" are ignored. Save the file when done.
+# If you make major requirement changes after already evaluating companies,
+# also increment INTELLIGENCE_TARGET_PROFILE_VERSION in .env / GitHub Secrets.
+# ==============================================================================
+
+Profile Name: B2B Enterprise AI & Frontier Labs
+
+What Makes a Company Useful / Good Fit For Us:
+- The company builds a core AI/ML product, foundation model, developer platform, or applied enterprise AI solution (not merely adding an "AI" buzzword without real product evidence).
+- Evidence shows B2B or enterprise readiness: commercial APIs, developer documentation, enterprise deployments, security/compliance posture, or paying commercial customers.
+- Evidence shows technical depth: engineering/research team hiring, published research/benchmarks, technical architecture documentation, or real differentiated technology.
+- Independent external market signals exist: credible news coverage, partnerships, product launches, customer adoption, or funding traction.
+- Red flags / Not useful: purely consumer-only non-tech businesses, brochure websites with no verifiable product, stalled/inactive companies, or no accessible public evidence.

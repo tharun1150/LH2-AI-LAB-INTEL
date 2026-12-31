@@ -1,10 +1,21 @@
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+import re
+from typing import Any, Optional, Union
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.company_intelligence import TargetProfileModel, TargetProfileVersionModel
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_STOPWORDS = {
+    "about", "after", "also", "been", "being", "builds", "building", "company",
+    "companies", "evidence", "good", "have", "into", "makes", "more", "most",
+    "must", "not", "only", "other", "our", "shows", "such", "that", "their",
+    "them", "these", "this", "useful", "what", "when", "with", "without", "your",
+}
 
 
 @dataclass(frozen=True)
@@ -44,12 +55,14 @@ class TargetProfile:
     criteria: tuple[EvaluationCriterion, ...]
     decision_rules: FitDecisionRules
     freshness_rules: FreshnessRules
+    custom_requirements: str = ""
+    custom_keywords: tuple[str, ...] = ()
 
     def weights_dict(self) -> dict[str, int]:
         return {c.key: c.weight for c in self.criteria}
 
     def to_prompt_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "profile_version": self.profile_version,
             "name": self.name,
             "description": self.description,
@@ -70,6 +83,9 @@ class TargetProfile:
                 "insufficient_data": "failed evidence sufficiency gate",
             },
         }
+        if self.custom_requirements:
+            payload["user_requirements"] = self.custom_requirements
+        return payload
 
 
 DEFAULT_TARGET_PROFILE = TargetProfile(
@@ -114,16 +130,54 @@ DEFAULT_TARGET_PROFILE = TargetProfile(
 )
 
 
-def get_target_profile(profile_version: int = 1) -> TargetProfile:
-    if profile_version == DEFAULT_TARGET_PROFILE.profile_version:
-        return DEFAULT_TARGET_PROFILE
+def _resolve_requirements_path(requirements_path: Optional[Union[str, Path]]) -> Path:
+    raw = requirements_path or get_settings().company_requirements_path
+    p = Path(raw)
+    return p if p.is_absolute() else _PROJECT_ROOT / p
+
+
+def load_company_requirements(
+    requirements_path: Optional[Union[str, Path]] = None,
+) -> tuple[Optional[str], str, tuple[str, ...]]:
+    """Load user-edited requirements text, optional profile name, and keywords from .txt."""
+    path = _resolve_requirements_path(requirements_path)
+    if not path.is_file():
+        return None, "", ()
+
+    profile_name: Optional[str] = None
+    active_lines: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.lower().startswith("profile name:"):
+            candidate = stripped.split(":", 1)[1].strip()
+            if candidate:
+                profile_name = candidate
+            continue
+        active_lines.append(stripped)
+
+    body = "\n".join(active_lines).strip()
+    tokens = re.findall(r"[a-z0-9]{4,}", body.lower())
+    keywords = tuple(dict.fromkeys(tok for tok in tokens if tok not in _STOPWORDS))
+    return profile_name, body, keywords[:40]
+
+
+def get_target_profile(
+    profile_version: int = 1,
+    *,
+    requirements_path: Optional[Union[str, Path]] = None,
+) -> TargetProfile:
+    custom_name, custom_body, custom_keywords = load_company_requirements(requirements_path)
     return TargetProfile(
         profile_version=profile_version,
-        name=DEFAULT_TARGET_PROFILE.name,
+        name=custom_name or DEFAULT_TARGET_PROFILE.name,
         description=DEFAULT_TARGET_PROFILE.description,
         criteria=DEFAULT_TARGET_PROFILE.criteria,
         decision_rules=DEFAULT_TARGET_PROFILE.decision_rules,
         freshness_rules=DEFAULT_TARGET_PROFILE.freshness_rules,
+        custom_requirements=custom_body,
+        custom_keywords=custom_keywords,
     )
 
 
@@ -178,6 +232,7 @@ async def ensure_target_profile_persisted(
                     "min_criteria_covered": profile.decision_rules.min_criteria_covered,
                     "min_independent_origins": profile.decision_rules.min_independent_origins,
                     "require_browser_verification": profile.decision_rules.require_browser_verification,
+                    "custom_requirements": profile.custom_requirements,
                 },
             )
         )

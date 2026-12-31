@@ -29,6 +29,7 @@ from app.judge import (
     GeminiJudge,
     LLMCallResult,
     RateLimitLLMError,
+    build_judge_prompt,
     compute_backend_verdict,
     parse_verdict_from_raw,
 )
@@ -801,3 +802,61 @@ async def test_rate_limit_reschedules_job_preserving_evidence(db_factory) -> Non
         assert limited.evidence_snapshot is not None
         assert limited.available_at > utc_now()
         assert untouched.status == "pending"
+
+
+def test_custom_company_requirements_txt_flows_to_evidence_and_prompt(tmp_path) -> None:
+    # Default repo-root company_requirements.txt loads cleanly.
+    default_profile = get_target_profile(1)
+    assert "core AI/ML product" in default_profile.custom_requirements
+
+    req_file = tmp_path / "custom_req.txt"
+    req_file.write_text(
+        "# User comment ignored\n"
+        "Profile Name: Healthcare Payments SaaS\n"
+        "Look for healthcare billing automation platforms serving hospitals with HIPAA compliance.\n",
+        encoding="utf-8",
+    )
+    custom = get_target_profile(1, requirements_path=str(req_file))
+    assert custom.name == "Healthcare Payments SaaS"
+    assert "hospitals" in custom.custom_requirements
+
+    report = normalize_and_validate_evidence(
+        company_name="MedPay",
+        website="https://medpay.example",
+        profile=custom,
+        evidence_snapshot={
+            "http": {
+                "status": "completed",
+                "pages": [
+                    {
+                        "final_url": "https://medpay.example",
+                        "canonical_url": "https://medpay.example",
+                        "page_title": "MedPay Hospital Billing",
+                        "text_excerpt": "Automated healthcare billing automation software for hospitals with full HIPAA compliance.",
+                        "source_type": "official_website",
+                        "collection_method": "httpx",
+                    }
+                ],
+            },
+            "browser": {
+                "status": "completed",
+                "collection_method": "playwright",
+                "final_url": "https://medpay.example",
+                "title": "MedPay",
+                "text_excerpt": "Hospital billing automation platform.",
+            },
+            "news": [],
+        },
+    )
+    assert report.sufficient_evidence is True
+    assert "custom_requirements" in report.criteria_covered
+
+    prompt = build_judge_prompt(
+        company_name="MedPay",
+        website="https://medpay.example",
+        evidence_package={"evidence": []},
+        profile_version=1,
+        requirements_path=str(req_file),
+    )
+    assert "Healthcare Payments SaaS" in prompt
+    assert "hospitals with HIPAA compliance" in prompt

@@ -14,6 +14,7 @@ COPY app ./app
 COPY scheduler ./scheduler
 COPY alembic ./alembic
 COPY alembic.ini ./
+COPY company_requirements.txt ./
 
 EXPOSE 8000
 

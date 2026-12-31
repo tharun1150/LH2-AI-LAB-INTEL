@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     intelligence_max_llm_calls_per_company_day: int = Field(default=3, ge=1)
     intelligence_writeback_worksheet: str = "Results"
     intelligence_writeback_enabled: bool = True
+    company_requirements_path: str = "company_requirements.txt"
 
 
 @lru_cache(maxsize=1)
