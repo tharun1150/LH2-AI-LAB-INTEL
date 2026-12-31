@@ -31,3 +31,24 @@ def test_readiness_returns_503_without_database_url(monkeypatch) -> None:
     monkeypatch.setattr("app.main.get_settings", lambda: Settings(_env_file=None, database_url=None))
     response = client.get("/health/ready")
     assert response.status_code == 503
+
+
+def test_root_serves_json_and_html() -> None:
+    json_resp = client.get("/", headers={"Accept": "application/json"})
+    assert json_resp.status_code == 200
+    assert json_resp.json()["endpoints"]["verdicts"] == "/api/v1/verdicts"
+    assert json_resp.json()["endpoints"]["run_pipeline"] == "/api/v1/pipeline/run"
+
+    html_resp = client.get("/", headers={"Accept": "text/html"})
+    assert html_resp.status_code == 200
+    assert "text/html" in html_resp.headers["content-type"]
+    assert "LH2 AI Lab Intel" in html_resp.text
+
+
+def test_intelligence_query_returns_503_without_database_url(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.api.intelligence_routes.get_settings",
+        lambda: Settings(_env_file=None, database_url=None),
+    )
+    response = client.get("/api/v1/verdicts")
+    assert response.status_code == 503

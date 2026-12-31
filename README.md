@@ -69,9 +69,13 @@ Three tracked `signal_tasks` run per company `ResearchRun`:
 
 `evidence_records.collection_method` also permits `manual` for operator-supplied entries.
 
-## Deployment Processes
+## Deployment Processes & On-Demand API
 All processes share this single codebase and connect to Neon Postgres:
 - **API Web Service (Render):** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`
+  - `GET /`: interactive web UI (browsers) or JSON service index (API clients)
+  - `GET /health`, `GET /health/ready`, `GET /metrics`: liveness, DB readiness, and metrics
+  - `GET /api/v1/companies`, `GET /api/v1/companies/{source_row_id}`, `GET /api/v1/verdicts`: query persisted verdicts, reasoning, follow-up questions, signal tasks, and evidence on demand
+  - `POST /api/v1/pipeline/run` (`X-Admin-API-Key`): trigger end-to-end ingestion, outbox dispatch, research, Gemini judgment, and `Results` tab write-back (`Company ID`, `Company`, `Website`, `Fit Verdict`, `Fit Score`, `Confidence`, `Reasoning`, `Follow-up Question`, `Evidence URLs`, `Key Signals`, `Risks`, `Is AI Lab`, `Profile Version`, `Model`, `Evaluated At`) on demand
 - **Scheduled Pipeline (GitHub Actions `.github/workflows/pipeline.yml`, every 30 min):**
   1. `python -m scheduler.periodic_scheduler --once` (safety scan + Drive channel renewal + staging retention)
   2. `python -m app.modules.ingestion.workers.reconciliation_worker --once --max-items 100 --max-seconds 300` (drains queued reconciliations)

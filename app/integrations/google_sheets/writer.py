@@ -7,18 +7,60 @@ RESULTS_HEADERS = [
     "Company ID",
     "Company",
     "Website",
-    "Is AI Lab",
+    "Fit Verdict",
     "Fit Score",
-    "Category",
     "Confidence",
-    "Summary",
+    "Reasoning",
+    "Follow-up Question",
+    "Evidence URLs",
     "Key Signals",
     "Risks",
-    "Evidence URLs",
+    "Is AI Lab",
     "Profile Version",
     "Model",
     "Evaluated At",
 ]
+
+
+def _end_col_letter(num_cols: int) -> str:
+    return chr(ord("A") + num_cols - 1)
+
+
+def build_results_row(
+    *,
+    source_row_id: str,
+    company_name: str,
+    website: str,
+    fit: str,
+    fit_score: int,
+    confidence_score: float,
+    reasoning: str,
+    follow_up_question: Optional[str],
+    evidence_urls: list[str],
+    key_signals: list[str],
+    risks: list[str],
+    is_ai_lab: bool,
+    profile_version: int,
+    model: str,
+    evaluated_at_iso: str,
+) -> list[Any]:
+    return [
+        source_row_id,
+        company_name,
+        website,
+        fit,
+        fit_score,
+        round(float(confidence_score), 3),
+        (reasoning or "")[:1500],
+        (follow_up_question or "")[:500],
+        "; ".join(evidence_urls),
+        "; ".join(key_signals),
+        "; ".join(risks),
+        bool(is_ai_lab),
+        profile_version,
+        model,
+        evaluated_at_iso,
+    ]
 
 
 class SheetVerdictWriter(Protocol):
@@ -70,20 +112,21 @@ class GoogleSheetsVerdictWriter:
             )
 
         quoted_tab = worksheet_name.replace("'", "''")
+        end_col = _end_col_letter(len(RESULTS_HEADERS))
         existing_header = call_with_retry(
             lambda: sheets_service.spreadsheets()
             .values()
-            .get(spreadsheetId=spreadsheet_id, range=f"'{quoted_tab}'!A1:N1")
+            .get(spreadsheetId=spreadsheet_id, range=f"'{quoted_tab}'!A1:{end_col}1")
             .execute(),
             max_retries=self._max_retries,
         ).get("values", [])
-        if not existing_header:
+        if not existing_header or existing_header[0] != RESULTS_HEADERS:
             call_with_retry(
                 lambda: sheets_service.spreadsheets()
                 .values()
                 .update(
                     spreadsheetId=spreadsheet_id,
-                    range=f"'{quoted_tab}'!A1:N1",
+                    range=f"'{quoted_tab}'!A1:{end_col}1",
                     valueInputOption="RAW",
                     body={"values": [RESULTS_HEADERS]},
                 )
@@ -120,13 +163,14 @@ class GoogleSheetsVerdictWriter:
                 target_row_num = idx
                 break
 
+        end_col = _end_col_letter(len(RESULTS_HEADERS))
         if target_row_num is not None:
             call_with_retry(
                 lambda: sheets_service.spreadsheets()
                 .values()
                 .update(
                     spreadsheetId=spreadsheet_id,
-                    range=f"'{quoted_tab}'!A{target_row_num}:N{target_row_num}",
+                    range=f"'{quoted_tab}'!A{target_row_num}:{end_col}{target_row_num}",
                     valueInputOption="RAW",
                     body={"values": [row_values]},
                 )
@@ -140,7 +184,7 @@ class GoogleSheetsVerdictWriter:
             .values()
             .append(
                 spreadsheetId=spreadsheet_id,
-                range=f"'{quoted_tab}'!A:N",
+                range=f"'{quoted_tab}'!A:{end_col}",
                 valueInputOption="RAW",
                 insertDataOption="INSERT_ROWS",
                 body={"values": [row_values]},

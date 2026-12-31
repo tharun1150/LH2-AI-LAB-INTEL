@@ -23,7 +23,11 @@ from app.enrich.evidence import normalize_and_validate_evidence
 from app.enrich.http_collector import HttpCollectionResult, collect_official_website_http
 from app.enrich.news import NewsItem, fetch_company_news
 from app.integrations.google_sheets.client import GoogleClientFactory
-from app.integrations.google_sheets.writer import GoogleSheetsVerdictWriter, SheetVerdictWriter
+from app.integrations.google_sheets.writer import (
+    GoogleSheetsVerdictWriter,
+    SheetVerdictWriter,
+    build_results_row,
+)
 from app.judge import (
     PROMPT_VERSION,
     AmbiguousLLMTimeoutError,
@@ -752,22 +756,23 @@ class IntelligenceWorker:
             sync_log_status = "skipped_stale"
             sync_error = "Company input_hash changed during research; skipped stale Sheet write-back"
         elif self._sheet_writer is not None and spreadsheet_id is not None:
-            row_values = [
-                source_row_id,
-                company_name,
-                website,
-                verdict.is_ai_lab,
-                decision.fit_score,
-                verdict.category,
-                decision.confidence_score,
-                verdict.summary,
-                "; ".join(verdict.key_signals),
-                "; ".join(verdict.risks),
-                "; ".join(resolved_urls),
-                profile_version,
-                llm_model,
-                evaluated_at.isoformat(),
-            ]
+            row_values = build_results_row(
+                source_row_id=source_row_id,
+                company_name=company_name,
+                website=website,
+                fit=decision.fit,
+                fit_score=decision.fit_score,
+                confidence_score=decision.confidence_score,
+                reasoning=verdict.resolved_reasoning(),
+                follow_up_question=verdict.follow_up_question,
+                evidence_urls=resolved_urls,
+                key_signals=verdict.key_signals,
+                risks=verdict.risks,
+                is_ai_lab=verdict.is_ai_lab,
+                profile_version=profile_version,
+                model=llm_model,
+                evaluated_at_iso=evaluated_at.isoformat(),
+            )
             try:
                 await self._sheet_writer.upsert_verdict(
                     spreadsheet_id=spreadsheet_id,
@@ -840,20 +845,22 @@ class IntelligenceWorker:
         async with self._session_factory() as session:
             rows = (
                 await session.execute(
-                    select(SheetSyncLog, Verdict, SourceCompanyRecord, DataSource)
+                    select(SheetSyncLog, Verdict, SourceCompanyRecord, DataSource, IntelligenceJob)
                     .join(Verdict, SheetSyncLog.verdict_id == Verdict.id)
                     .join(
                         SourceCompanyRecord,
                         SheetSyncLog.source_company_record_id == SourceCompanyRecord.id,
                     )
                     .join(DataSource, SourceCompanyRecord.source_id == DataSource.id)
+                    .outerjoin(ResearchRun, Verdict.research_run_id == ResearchRun.id)
+                    .outerjoin(IntelligenceJob, ResearchRun.intelligence_job_id == IntelligenceJob.id)
                     .where(SheetSyncLog.status == "failed")
                     .order_by(SheetSyncLog.created_at.asc())
                     .limit(limit)
                 )
             ).all()
 
-        for sync_log, verdict, src_rec, source in rows:
+        for sync_log, verdict, src_rec, source, job in rows:
             ev_urls: list[str] = []
             async with self._session_factory() as session:
                 ev_urls = list(
@@ -870,22 +877,24 @@ class IntelligenceWorker:
                     .scalars()
                     .all()
                 )
-            row_values = [
-                src_rec.source_row_id,
-                src_rec.source_company_name,
-                src_rec.source_website,
-                verdict.fit in {"fit", "partial_fit"},
-                verdict.fit_score,
-                "ai_company",
-                float(verdict.confidence_score),
-                verdict.reasoning[:1000],
-                "",
-                "",
-                "; ".join(ev_urls),
-                verdict.profile_version,
-                verdict.llm_model,
-                verdict.created_at.isoformat(),
-            ]
+            job_verdict = (job.verdict if job and isinstance(job.verdict, dict) else {})
+            row_values = build_results_row(
+                source_row_id=src_rec.source_row_id,
+                company_name=src_rec.source_company_name,
+                website=src_rec.source_website,
+                fit=verdict.fit,
+                fit_score=verdict.fit_score,
+                confidence_score=float(verdict.confidence_score),
+                reasoning=verdict.reasoning,
+                follow_up_question=verdict.follow_up_question,
+                evidence_urls=ev_urls,
+                key_signals=[str(x) for x in job_verdict.get("key_signals", [])],
+                risks=[str(x) for x in job_verdict.get("risks", [])],
+                is_ai_lab=bool(job_verdict.get("is_ai_lab", verdict.fit in {"fit", "partial_fit"})),
+                profile_version=verdict.profile_version,
+                model=verdict.llm_model,
+                evaluated_at_iso=verdict.created_at.isoformat(),
+            )
             try:
                 await self._sheet_writer.upsert_verdict(
                     spreadsheet_id=source.spreadsheet_id,

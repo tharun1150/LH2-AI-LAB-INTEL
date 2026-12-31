@@ -6,12 +6,15 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import httpx
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api import intelligence_routes
+from app.api.intelligence_routes import get_runtime_session_factory, get_runtime_settings
 from app.core.config import Settings
 from app.core.security import generate_channel_token, hash_channel_token
 from app.core.target_profile import get_target_profile
@@ -21,6 +24,7 @@ from app.enrich.browser import run_browser_verification
 from app.enrich.evidence import normalize_and_validate_evidence
 from app.integrations.google_sheets.revision import parse_drive_version
 from app.integrations.google_sheets.snapshot_reader import RawSnapshot, parse_sheet_values
+from app.integrations.google_sheets.writer import RESULTS_HEADERS, build_results_row
 from app.judge import (
     LLMCallResult,
     compute_backend_verdict,
@@ -43,6 +47,7 @@ from app.models import (
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.services.notification_service import NotificationService
 from app.modules.ingestion.workers.outbox_worker import OutboxWorker
+from app.main import app
 from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
 from app.pipeline import IntelligenceWorker
 
@@ -228,6 +233,39 @@ def test_backend_weighted_score_and_fabricated_evidence_id_rejection() -> None:
             browser_verified=True,
             has_conflicts=False,
         )
+
+
+def test_results_sheet_headers_and_shared_row_builder() -> None:
+    assert "Fit Verdict" in RESULTS_HEADERS
+    assert "Fit Score" in RESULTS_HEADERS
+    assert "Confidence" in RESULTS_HEADERS
+    assert "Reasoning" in RESULTS_HEADERS
+    assert "Follow-up Question" in RESULTS_HEADERS
+    assert "Evidence URLs" in RESULTS_HEADERS
+
+    row = build_results_row(
+        source_row_id="LH2-001",
+        company_name="OpenAI",
+        website="https://openai.com",
+        fit="fit",
+        fit_score=91,
+        confidence_score=0.9,
+        reasoning="Structured analytical reasoning",
+        follow_up_question="Enterprise SLA?",
+        evidence_urls=["https://openai.com", "https://openai.com/enterprise"],
+        key_signals=["Frontier models"],
+        risks=["High compute cost"],
+        is_ai_lab=True,
+        profile_version=1,
+        model="gemini-2.5-flash",
+        evaluated_at_iso="2026-12-31T10:00:00+00:00",
+    )
+    assert len(row) == len(RESULTS_HEADERS)
+    header_map = dict(zip(RESULTS_HEADERS, row))
+    assert header_map["Fit Verdict"] == "fit"
+    assert header_map["Reasoning"] == "Structured analytical reasoning"
+    assert header_map["Follow-up Question"] == "Enterprise SLA?"
+    assert header_map["Evidence URLs"] == "https://openai.com; https://openai.com/enterprise"
 
 
 class _FakeSnapshotReader:
@@ -443,13 +481,13 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
     class _FlakyWriter:
         def __init__(self) -> None:
             self.fail_next = True
-            self.rows: list[tuple[str, str]] = []
+            self.rows: list[tuple[str, str, list[Any]]] = []
 
         async def upsert_verdict(self, *, spreadsheet_id, worksheet_name, source_row_id, row_values) -> None:
             if self.fail_next:
                 self.fail_next = False
                 raise RuntimeError("Transient Sheets 503")
-            self.rows.append((worksheet_name, source_row_id))
+            self.rows.append((worksheet_name, source_row_id, row_values))
 
     async def _fake_signals(name: str, url: str) -> dict[str, Any]:
         return {
@@ -519,7 +557,42 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
     retried = await worker.retry_failed_sheet_syncs()
     assert retried == 1
     assert judge.calls == 1  # ZERO extra LLM call!
-    assert writer.rows == [("Results", "LH2-001")]
+    assert len(writer.rows) == 1
+    tab, sid, written_row = writer.rows[0]
+    assert (tab, sid) == ("Results", "LH2-001")
+    written_map = dict(zip(RESULTS_HEADERS, written_row))
+    assert written_map["Fit Verdict"] == "fit"
+    assert written_map["Follow-up Question"] == "Key enterprise SLA tiers?"
+    assert written_map["Reasoning"] == "Strong evidence across all criteria."
+
+    # Query endpoints return the persisted company, separated signals, evidence, and verdict.
+    app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as api:
+            companies_res = await api.get("/api/v1/companies")
+            assert companies_res.status_code == 200
+            assert companies_res.json()["count"] == 1
+            assert companies_res.json()["items"][0]["latest_verdict"]["fit"] == "fit"
+
+            detail_res = await api.get("/api/v1/companies/LH2-001")
+            assert detail_res.status_code == 200
+            detail = detail_res.json()
+            assert len(detail["signal_tasks"]) == 3
+            assert len(detail["evidence"]) == 3
+            assert detail["verdict"]["follow_up_question"] == "Key enterprise SLA tiers?"
+            assert detail["sheet_sync_logs"][0]["status"] == "synced"
+
+            verdicts_res = await api.get("/api/v1/verdicts?fit=fit")
+            assert verdicts_res.status_code == 200
+            assert verdicts_res.json()["count"] == 1
+            assert verdicts_res.json()["items"][0]["follow_up_question"] == "Key enterprise SLA tiers?"
+
+            missing_res = await api.get("/api/v1/companies/LH2-999")
+            assert missing_res.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
 
     async with db_factory() as session:
         sl = (await session.execute(select(SheetSyncLog))).scalar_one()
@@ -554,3 +627,69 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
     ).run_once()
     assert insuff is not None and insuff.status == "completed"
     assert judge.calls == 1  # still 1!
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_on_demand_pipeline_run_endpoint_requires_key_and_executes(db_factory, monkeypatch) -> None:
+    test_settings = Settings(
+        _env_file=None,
+        database_url=TEST_DATABASE_URL,
+        admin_api_key="test-secret-admin-key",
+        gemini_api_key="fake-gemini-key",
+        ingestion_debounce_seconds=0,
+    )
+    async with db_factory() as session:
+        async with session.begin():
+            session.add(
+                DataSource(
+                    name="LH2 Sheet",
+                    provider="google_sheets",
+                    spreadsheet_id=f"sheet-{uuid.uuid4()}",
+                    worksheet_name="Sheet1",
+                    range_config={"range": "A:E"},
+                    status="active",
+                )
+            )
+
+    class _DummyReconciler:
+        def __init__(self, session_factory, settings=None) -> None:
+            pass
+
+        async def drain(self, *, max_items: int = 50, max_seconds: float = 60.0):
+            return []
+
+    class _DummyIntel:
+        def __init__(self, session_factory, settings=None) -> None:
+            pass
+
+        async def retry_failed_sheet_syncs(self) -> int:
+            return 0
+
+        async def run_batch(self, *, max_jobs: int = 10, max_seconds: float = 120.0):
+            return []
+
+    monkeypatch.setattr("app.core.security.get_settings", lambda: test_settings)
+    monkeypatch.setattr(intelligence_routes, "ReconciliationWorker", _DummyReconciler)
+    monkeypatch.setattr(intelligence_routes, "IntelligenceWorker", _DummyIntel)
+    app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
+    app.dependency_overrides[get_runtime_settings] = lambda: test_settings
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as api:
+            unauth = await api.post("/api/v1/pipeline/run", json={})
+            assert unauth.status_code == 401
+
+            ok = await api.post(
+                "/api/v1/pipeline/run",
+                headers={"X-Admin-API-Key": "test-secret-admin-key"},
+                json={},
+            )
+            assert ok.status_code == 200
+            payload = ok.json()
+            assert payload["sources_enqueued"] == 1
+            assert payload["outbox_dispatched"] == 0
+            assert payload["research_skipped_reason"] is None
+    finally:
+        app.dependency_overrides.clear()
