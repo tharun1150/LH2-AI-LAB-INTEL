@@ -207,6 +207,52 @@ def _match_criterion_assessment(
     return None
 
 
+def extract_criteria_lists(
+    verdict: CompanyVerdict,
+    profile: TargetProfile,
+) -> tuple[list[str], list[str]]:
+    """Split target criteria cleanly into matching vs missing lists from validated criterion assessments."""
+    matching: list[str] = []
+    missing: list[str] = []
+    for criterion in profile.criteria:
+        ca = _match_criterion_assessment(
+            verdict.criterion_assessments, criterion.key, criterion.name
+        )
+        if ca is not None and ca.assessment in {"supported", "partially_supported"}:
+            matching.append(criterion.name)
+        else:
+            missing.append(criterion.name)
+    return matching, missing
+
+
+def derive_evidence_status(
+    *,
+    sufficient_evidence: bool,
+    browser_verified: bool,
+    independent_origin_count: int,
+) -> str:
+    """Controlled Evidence Status value: complete | partial | insufficient."""
+    if not sufficient_evidence:
+        return "insufficient"
+    if browser_verified and independent_origin_count >= 1:
+        return "complete"
+    return "partial"
+
+
+def derive_browser_verification_status(
+    browser_status: Optional[str],
+    browser_verified: bool,
+) -> str:
+    """Controlled Browser Verification value: verified | failed | blocked | not_attempted."""
+    if browser_verified or browser_status == "completed":
+        return "verified"
+    if browser_status == "blocked":
+        return "blocked"
+    if browser_status in {"failed", "error"}:
+        return "failed"
+    return "not_attempted"
+
+
 def compute_backend_verdict(
     *,
     verdict: CompanyVerdict,

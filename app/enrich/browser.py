@@ -9,6 +9,25 @@ from app.enrich.collector_runtime import domain_of_url
 
 _DEEP_LINK_TOKENS = ("/products", "/product", "/solutions", "/enterprise", "/platform", "/about")
 _BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
+_BLOCKED_MARKERS = (
+    "verify you are human",
+    "cf-challenge",
+    "attention required! | cloudflare",
+    "just a moment...",
+    "enable javascript and cookies to continue",
+    "access denied",
+    "checking your browser before accessing",
+)
+
+
+def _detect_blocked_reason(status_code: Optional[int], title: str, body_text: str) -> Optional[str]:
+    if status_code in {403, 429}:
+        return f"Blocked HTTP {status_code} by target site"
+    combined = f"{title} {body_text[:1200]}".lower()
+    for marker in _BLOCKED_MARKERS:
+        if marker in combined:
+            return f"Blocked by anti-bot challenge ({marker})"
+    return None
 
 
 async def _abort_heavy_assets(route: Any) -> None:
@@ -119,12 +138,25 @@ class SharedBrowserPool:
                 try:
                     page = await context.new_page()
                     await page.route("**/*", _abort_heavy_assets)
-                    await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    nav_resp = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    nav_status = nav_resp.status if nav_resp is not None else None
                     title = (await page.title() or "").strip()
                     body_text = await page.inner_text("body")
                     final_url = page.url or target_url
                     collapsed = re.sub(r"\s+", " ", body_text or "").strip()
                     depth = "lightweight"
+                    blocked_reason = _detect_blocked_reason(nav_status, title, collapsed)
+                    if blocked_reason is not None:
+                        return BrowserVerificationResult(
+                            requested_url=target_url,
+                            final_url=sanitize_pg_text(final_url),
+                            title=sanitize_pg_text(title[:500]),
+                            text_excerpt="",
+                            status="blocked",
+                            collection_method="playwright",
+                            depth=depth,
+                            error=blocked_reason,
+                        )
 
                     if force_deep or (deep_if_thin and len(collapsed) < thin_threshold_chars):
                         hrefs = await page.eval_on_selector_all(

@@ -41,7 +41,10 @@ from app.integrations.google_sheets.client import GoogleClientFactory
 from app.integrations.google_sheets.writer import (
     GoogleSheetsVerdictWriter,
     SheetVerdictWriter,
+    build_evidence_sheet_row,
+    build_pipeline_run_sheet_row,
     build_results_row,
+    format_sheet_timestamp,
 )
 from app.judge import (
     PROMPT_VERSION,
@@ -54,15 +57,20 @@ from app.judge import (
     PermanentLLMError,
     RateLimitLLMError,
     compute_backend_verdict,
+    derive_browser_verification_status,
+    derive_evidence_status,
+    extract_criteria_lists,
     parse_batch_verdicts_from_raw,
     parse_verdict_from_raw,
 )
 from app.llm_gateway import NoBatchCapacityError, ProviderQuotaState, QuotaAwareLLMGateway
 from app.models.company_intelligence import (
     EvidenceRecord,
+    PipelineBatch,
     ResearchRun,
     SheetSyncLog,
     SignalTask,
+    StageRun,
     Verdict,
     VerdictEvidence,
 )
@@ -395,6 +403,56 @@ class IntelligenceWorker:
                 worksheet_name=src_ws,
                 entries=src_entries,
             )
+
+    async def _sync_observability_tabs(
+        self,
+        spreadsheet_id: str,
+        *,
+        evidence_rows: list[list[Any]],
+        pipeline_run_rows: list[list[Any]],
+    ) -> None:
+        """Mirror normalized Evidence and Pipeline Runs tabs when supported by the writer."""
+        if self._sheet_writer is None:
+            return
+        if evidence_rows and hasattr(self._sheet_writer, "batch_upsert_evidence_rows"):
+            await self._sheet_writer.batch_upsert_evidence_rows(
+                spreadsheet_id=spreadsheet_id,
+                worksheet_name=self._settings.intelligence_evidence_worksheet,
+                rows=evidence_rows,
+            )
+        if pipeline_run_rows and hasattr(self._sheet_writer, "batch_append_pipeline_runs"):
+            await self._sheet_writer.batch_append_pipeline_runs(
+                spreadsheet_id=spreadsheet_id,
+                worksheet_name=self._settings.intelligence_runs_worksheet,
+                rows=pipeline_run_rows,
+            )
+
+    @staticmethod
+    def _build_stage_run(
+        *,
+        company_job_id: uuid.UUID,
+        batch_id: Optional[uuid.UUID],
+        stage_name: str,
+        status: str,
+        started_at: Optional[datetime],
+        completed_at: Optional[datetime],
+        duration_seconds: float,
+        attempt_number: int = 1,
+        error_message: Optional[str] = None,
+    ) -> StageRun:
+        return StageRun(
+            id=uuid.uuid4(),
+            company_job_id=company_job_id,
+            batch_id=batch_id,
+            stage_name=stage_name,
+            status=status,
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_seconds=round(max(0.0, float(duration_seconds)), 3),
+            attempt_number=max(1, int(attempt_number)),
+            error_message=sanitize_pg_text(error_message)[:4000] if error_message else None,
+            created_at=utc_now(),
+        )
 
     async def _claim_next_job(self) -> Optional[tuple[uuid.UUID, int]]:
         now = utc_now()
@@ -1065,6 +1123,16 @@ class IntelligenceWorker:
             sync_log_status = "skipped_stale"
             sync_error = "Company input_hash changed during research; skipped stale Sheet write-back"
         elif self._sheet_writer is not None and spreadsheet_id is not None:
+            matching_c, missing_c = extract_criteria_lists(verdict, profile)
+            br_ver = derive_browser_verification_status(
+                str(browser_block.get("status") or ""), quality_report.browser_verified
+            )
+            ev_st = derive_evidence_status(
+                sufficient_evidence=quality_report.sufficient_evidence,
+                browser_verified=quality_report.browser_verified,
+                independent_origin_count=quality_report.independent_origin_count,
+            )
+            eval_ts = format_sheet_timestamp(evaluated_at, self._settings.sheet_timezone)
             row_values = build_results_row(
                 source_row_id=source_row_id,
                 company_name=company_name,
@@ -1080,7 +1148,14 @@ class IntelligenceWorker:
                 is_ai_lab=verdict.is_ai_lab,
                 profile_version=profile_version,
                 model=llm_model,
-                evaluated_at_iso=evaluated_at.isoformat(),
+                evaluated_at_iso=eval_ts,
+                matching_criteria=matching_c,
+                missing_criteria=missing_c,
+                evidence_status=ev_st,
+                browser_verification=br_ver,
+                processing_status="completed",
+                last_processed_at_iso=eval_ts,
+                last_error="",
             )
             try:
                 await self._sheet_writer.upsert_verdict(
@@ -1191,6 +1266,25 @@ class IntelligenceWorker:
                     .all()
                 )
             job_verdict = job.verdict if job and isinstance(job.verdict, dict) else {}
+            profile = get_target_profile(
+                verdict.profile_version,
+                requirements_path=self._settings.company_requirements_path,
+            )
+            matching_c: list[str] = []
+            missing_c: list[str] = []
+            try:
+                cv_tmp = CompanyVerdict.model_validate(
+                    {
+                        "summary": verdict.reasoning[:500] or verdict.fit,
+                        "reasoning": verdict.reasoning,
+                        "criterion_assessments": verdict.criterion_assessments or [],
+                        "follow_up_question": verdict.follow_up_question or "?",
+                    }
+                )
+                matching_c, missing_c = extract_criteria_lists(cv_tmp, profile)
+            except Exception:
+                pass
+            eval_ts = format_sheet_timestamp(verdict.created_at, self._settings.sheet_timezone)
             row_values = build_results_row(
                 source_row_id=src_rec.source_row_id,
                 company_name=src_rec.source_company_name,
@@ -1206,7 +1300,14 @@ class IntelligenceWorker:
                 is_ai_lab=bool(job_verdict.get("is_ai_lab", verdict.fit in {"fit", "partial_fit"})),
                 profile_version=verdict.profile_version,
                 model=verdict.llm_model,
-                evaluated_at_iso=verdict.created_at.isoformat(),
+                evaluated_at_iso=eval_ts,
+                matching_criteria=matching_c,
+                missing_criteria=missing_c,
+                evidence_status=str(job_verdict.get("evidence_status") or "complete"),
+                browser_verification=str(job_verdict.get("browser_verification") or "verified"),
+                processing_status="completed",
+                last_processed_at_iso=eval_ts,
+                last_error="",
             )
             pending_by_sheet.setdefault(source.spreadsheet_id, []).append(
                 (sync_log.id, src_rec.source_row_id, source.worksheet_name, row_values)
@@ -1350,10 +1451,14 @@ class IntelligenceWorker:
     ) -> tuple[Optional[uuid.UUID], Optional[str], Optional[list[Any]], bool]:
         """Persist verdict + links + job state in Postgres; return info for bulk Sheet sync."""
         evaluated_at = utc_now()
+        evaluated_iso = format_sheet_timestamp(evaluated_at, self._settings.sheet_timezone)
         ev_map: dict[str, tuple[uuid.UUID, str, str]] = ctx["ev_ref_to_db"]
         resolved_urls = [
             ev_map[eid][1] for eid in decision.cited_evidence_ids if eid in ev_map
         ] or [url for _, url, _ in ev_map.values()]
+        matching_c, missing_c = extract_criteria_lists(verdict, ctx["profile"])
+        ev_status = str(ctx.get("evidence_status") or "complete")
+        br_ver = str(ctx.get("browser_verification") or "not_attempted")
         verdict_dict = {
             **verdict.model_dump(),
             "fit": decision.fit,
@@ -1362,6 +1467,10 @@ class IntelligenceWorker:
             "confidence": decision.confidence_label,
             "confidence_score": decision.confidence_score,
             "evidence_urls": resolved_urls,
+            "matching_criteria": matching_c,
+            "missing_criteria": missing_c,
+            "evidence_status": ev_status,
+            "browser_verification": br_ver,
             "profile_version": ctx["profile_version"],
             "prompt_version": PROMPT_VERSION,
             "model": llm_model,
@@ -1467,7 +1576,14 @@ class IntelligenceWorker:
             is_ai_lab=verdict.is_ai_lab,
             profile_version=ctx["profile_version"],
             model=llm_model,
-            evaluated_at_iso=evaluated_at.isoformat(),
+            evaluated_at_iso=evaluated_iso,
+            matching_criteria=matching_c,
+            missing_criteria=missing_c,
+            evidence_status=ev_status,
+            browser_verification=br_ver,
+            processing_status="completed",
+            last_processed_at_iso=evaluated_iso,
+            last_error="",
         )
         return verdict_id, ctx["spreadsheet_id"], row_values, False
 
@@ -1476,8 +1592,9 @@ class IntelligenceWorker:
         max_jobs: int,
         *,
         max_seconds: Optional[float] = None,
+        trigger_type: str = "on_demand",
     ) -> list[JobExecutionOutcome]:
-        """Run safe checkpoint waves (default 25 jobs/wave) sharing one browser pool & cache."""
+        """Run safe checkpoint waves sharing a browser pool & cache while recording batches/stage_runs."""
         await self._seed_gateway_daily_counts()
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         wave_size = max(1, min(self._settings.intelligence_wave_size, max_jobs))
@@ -1492,6 +1609,25 @@ class IntelligenceWorker:
         all_outcomes: list[JobExecutionOutcome] = []
         remaining = max_jobs
 
+        batch_id = uuid.uuid4()
+        batch_started_dt = utc_now()
+        batch_t0 = time.monotonic()
+        batch_number = f"BATCH-{batch_started_dt:%Y%m%d-%H%M%S}-{str(batch_id)[:6]}"
+        primary_sheet_info: dict[str, str] = {}
+
+        async with self._session_factory() as session:
+            async with session.begin():
+                session.add(
+                    PipelineBatch(
+                        id=batch_id,
+                        batch_number=batch_number,
+                        trigger_type=trigger_type,
+                        status="running",
+                        started_at=batch_started_dt,
+                        created_at=batch_started_dt,
+                    )
+                )
+
         async def _execute_waves(browser_pool: Optional[SharedBrowserPool]) -> None:
             nonlocal remaining
             while remaining > 0:
@@ -1504,6 +1640,10 @@ class IntelligenceWorker:
                     adaptive_limiter=adaptive_limiter,
                     browser_pool=browser_pool,
                     deadline=deadline,
+                    batch_id=batch_id,
+                    batch_number=batch_number,
+                    trigger_type=trigger_type,
+                    primary_sheet_info=primary_sheet_info,
                 )
                 if not wave_outcomes:
                     break
@@ -1512,13 +1652,93 @@ class IntelligenceWorker:
                 if any(o.status in {"rate_limited", "skipped_budget"} for o in wave_outcomes):
                     break
 
-        if use_default_fetcher:
-            async with SharedBrowserPool(
-                max_concurrent_pages=self._settings.intelligence_browser_max_pages
-            ) as pool:
-                await _execute_waves(pool)
-        else:
-            await _execute_waves(None)
+        batch_error: Optional[str] = None
+        try:
+            if use_default_fetcher:
+                async with SharedBrowserPool(
+                    max_concurrent_pages=self._settings.intelligence_browser_max_pages
+                ) as pool:
+                    await _execute_waves(pool)
+            else:
+                await _execute_waves(None)
+        except Exception as exc:
+            batch_error = sanitize_pg_text(str(exc))[:4000]
+            raise
+        finally:
+            batch_completed_dt = utc_now()
+            batch_dur = round(max(0.0, time.monotonic() - batch_t0), 3)
+            completed_n = sum(1 for o in all_outcomes if o.status == "completed")
+            failed_n = sum(1 for o in all_outcomes if o.status in {"failed", "ambiguous_timeout"})
+            if batch_error:
+                final_batch_status = "failed"
+            elif failed_n > 0:
+                final_batch_status = "completed_with_errors"
+            else:
+                final_batch_status = "completed"
+
+            async with self._session_factory() as session:
+                async with session.begin():
+                    needs_rev_n = (
+                        await session.execute(
+                            select(func.count(Verdict.id))
+                            .join(ResearchRun, Verdict.research_run_id == ResearchRun.id)
+                            .join(IntelligenceJob, ResearchRun.intelligence_job_id == IntelligenceJob.id)
+                            .where(
+                                IntelligenceJob.batch_id == batch_id,
+                                Verdict.fit == "needs_review",
+                            )
+                        )
+                    ).scalar_one()
+                    db_batch = await session.get(PipelineBatch, batch_id)
+                    if db_batch is not None:
+                        db_batch.total_companies = len(all_outcomes)
+                        db_batch.completed_companies = completed_n
+                        db_batch.failed_companies = failed_n
+                        db_batch.needs_review = int(needs_rev_n or 0)
+                        db_batch.status = final_batch_status
+                        db_batch.completed_at = batch_completed_dt
+                        db_batch.duration_seconds = batch_dur
+                        db_batch.last_error = batch_error
+
+            if (
+                all_outcomes
+                and primary_sheet_info.get("spreadsheet_id")
+                and self._sheet_writer is not None
+                and hasattr(self._sheet_writer, "batch_append_pipeline_runs")
+            ):
+                try:
+                    summary_row = build_pipeline_run_sheet_row(
+                        batch_number=batch_number,
+                        run_id="SUMMARY",
+                        source_row_id="*ALL*",
+                        trigger_type=trigger_type,
+                        ingestion_status="completed",
+                        http_status="completed",
+                        browser_status="completed",
+                        evaluation_status="completed" if failed_n == 0 else "completed_with_errors",
+                        sheet_sync_status="completed",
+                        overall_status=final_batch_status,
+                        started_at_iso=format_sheet_timestamp(
+                            batch_started_dt, self._settings.sheet_timezone
+                        ),
+                        completed_at_iso=format_sheet_timestamp(
+                            batch_completed_dt, self._settings.sheet_timezone
+                        ),
+                        duration_seconds=batch_dur,
+                        last_error=f"completed={completed_n}, failed={failed_n}"
+                        if failed_n
+                        else (batch_error or ""),
+                    )
+                    await self._sheet_writer.batch_append_pipeline_runs(
+                        spreadsheet_id=primary_sheet_info["spreadsheet_id"],
+                        worksheet_name=self._settings.intelligence_runs_worksheet,
+                        rows=[summary_row],
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Could not append batch summary row to Pipeline Runs tab",
+                        extra={"batch_number": batch_number, "error": str(exc)},
+                    )
         return all_outcomes
 
     async def _run_optimized_wave(
@@ -1530,6 +1750,10 @@ class IntelligenceWorker:
         adaptive_limiter: AdaptiveConcurrencyController,
         browser_pool: Optional[SharedBrowserPool],
         deadline: Optional[float] = None,
+        batch_id: Optional[uuid.UUID] = None,
+        batch_number: Optional[str] = None,
+        trigger_type: str = "on_demand",
+        primary_sheet_info: Optional[dict[str, str]] = None,
     ) -> list[JobExecutionOutcome]:
         """Parallel collection + compact LLM batching + Neon commit + bulk Sheet sync for one wave."""
         claimed = await self._claim_batch_jobs(max_jobs)
@@ -1538,19 +1762,25 @@ class IntelligenceWorker:
 
         collect_sem = asyncio.Semaphore(self._settings.intelligence_http_max_concurrency)
         outcomes: list[JobExecutionOutcome] = []
-        eligible: list[dict[str, Any]] = []
         sheet_queue: list[tuple[dict[str, Any], uuid.UUID, str, list[Any]]] = []
+        failed_sheet_rows: list[tuple[str, Optional[str], str, list[Any]]] = []
+        pipeline_run_sheet_rows: dict[str, list[list[Any]]] = {}
+        effective_batch_num = batch_number or f"BATCH-{utc_now():%Y%m%d-%H%M%S}"
 
         use_default_fetcher = self._evidence_fetcher is default_signal_collector
 
         async def _prepare_one(
             job_id: uuid.UUID, claim_gen: int, browser_pool: Optional[SharedBrowserPool]
         ) -> Optional[dict[str, Any]]:
+            comp_t0 = time.monotonic()
+            comp_started_dt = utc_now()
             async with self._session_factory() as session:
                 async with session.begin():
                     job = await self._owns_job(session, job_id, claim_gen)
                     if job is None:
                         return None
+                    if batch_id is not None:
+                        job.batch_id = batch_id
                     src_rec = await session.get(SourceCompanyRecord, job.source_record_id)
                     if src_rec is None:
                         job.status = "failed"
@@ -1559,6 +1789,13 @@ class IntelligenceWorker:
                         job.lease_expires_at = None
                         return None
                     source = await session.get(DataSource, src_rec.source_id)
+                    if (
+                        primary_sheet_info is not None
+                        and source is not None
+                        and source.spreadsheet_id
+                        and "spreadsheet_id" not in primary_sheet_info
+                    ):
+                        primary_sheet_info["spreadsheet_id"] = source.spreadsheet_id
                     profile = get_target_profile(
                         job.profile_version,
                         requirements_path=self._settings.company_requirements_path,
@@ -1579,6 +1816,7 @@ class IntelligenceWorker:
                     ctx = {
                         "job_id": job_id,
                         "claim_generation": claim_gen,
+                        "attempt_number": max(1, int(job.attempt_count or 1)),
                         "company_id": job.company_id,
                         "source_record_id": src_rec.id,
                         "source_row_id": src_rec.source_row_id,
@@ -1593,6 +1831,8 @@ class IntelligenceWorker:
                         "execution_stage": job.execution_stage,
                         "research_run_id": rr.id,
                         "profile": profile,
+                        "comp_t0": comp_t0,
+                        "comp_started_dt": comp_started_dt,
                     }
 
             if ctx["execution_stage"] == "request_started" and ctx["raw_response"] is None:
@@ -1616,6 +1856,8 @@ class IntelligenceWorker:
                 )
                 return None
 
+            enr_started_dt = utc_now()
+            enr_t0 = time.monotonic()
             try:
                 if ctx["evidence_snapshot"] is None:
                     async with collect_sem:
@@ -1641,6 +1883,9 @@ class IntelligenceWorker:
                             job.evidence_snapshot = ctx["evidence_snapshot"]
                             job.execution_stage = "evidence_collected"
 
+                enr_completed_dt = utc_now()
+                enr_dur = round(max(0.0, time.monotonic() - enr_t0), 3)
+
                 report = normalize_and_validate_evidence(
                     company_name=ctx["company_name"],
                     website=ctx["website"],
@@ -1654,15 +1899,33 @@ class IntelligenceWorker:
                 browser_block = ctx["evidence_snapshot"].get("browser") or {}
                 ev_map: dict[str, tuple[uuid.UUID, str, str]] = {}
                 pkg_items: list[dict[str, Any]] = []
+                ev_sheet_rows: list[list[Any]] = []
+                ev_collected_iso = format_sheet_timestamp(now, self._settings.sheet_timezone)
+
+                http_st = str(http_block.get("status") or ("completed" if http_block.get("pages") else "failed"))
+                br_raw_status = browser_block.get("status")
+                br_st = str(br_raw_status or ("completed" if report.browser_verified else "failed"))
+                nw_st = str(news_meta.get("status") or "completed")
+                browser_ver_status = derive_browser_verification_status(
+                    str(br_raw_status) if br_raw_status is not None else None,
+                    report.browser_verified,
+                )
+                ev_status = derive_evidence_status(
+                    sufficient_evidence=report.sufficient_evidence,
+                    browser_verified=report.browser_verified,
+                    independent_origin_count=report.independent_origin_count,
+                )
+                stage_br_status = (
+                    "completed"
+                    if browser_ver_status == "verified"
+                    else ("blocked" if browser_ver_status == "blocked" else ("skipped" if browser_ver_status == "not_attempted" else "failed"))
+                )
 
                 async with self._session_factory() as session:
                     async with session.begin():
                         rr = await session.get(ResearchRun, ctx["research_run_id"])
                         if rr is not None:
                             rr.browser_verified = report.browser_verified
-                        http_st = str(http_block.get("status") or ("completed" if http_block.get("pages") else "failed"))
-                        br_st = str(browser_block.get("status") or ("completed" if report.browser_verified else "failed"))
-                        nw_st = str(news_meta.get("status") or "completed")
                         session.add_all(
                             [
                                 SignalTask(
@@ -1674,8 +1937,8 @@ class IntelligenceWorker:
                                     attempt_count=1,
                                     items_collected=len(http_block.get("pages") or []),
                                     error_message=http_block.get("error"),
-                                    started_at=now,
-                                    completed_at=now,
+                                    started_at=enr_started_dt,
+                                    completed_at=enr_completed_dt,
                                 ),
                                 SignalTask(
                                     id=uuid.uuid4(),
@@ -1686,21 +1949,46 @@ class IntelligenceWorker:
                                     attempt_count=1,
                                     items_collected=len(news_list),
                                     error_message=news_meta.get("error"),
-                                    started_at=now,
-                                    completed_at=now,
+                                    started_at=enr_started_dt,
+                                    completed_at=enr_completed_dt,
                                 ),
                                 SignalTask(
                                     id=uuid.uuid4(),
                                     research_run_id=ctx["research_run_id"],
                                     signal_key="browser_verification",
                                     collection_method="playwright",
-                                    status=br_st if br_st in {"completed", "failed"} else "completed",
+                                    status="completed" if br_st == "completed" else "failed",
                                     attempt_count=1,
                                     items_collected=1 if report.browser_verified else 0,
                                     error_message=browser_block.get("error"),
-                                    metadata_json={"depth": browser_block.get("depth", "lightweight")},
-                                    started_at=now,
-                                    completed_at=now,
+                                    metadata_json={
+                                        "depth": browser_block.get("depth", "lightweight"),
+                                        "browser_verification": browser_ver_status,
+                                    },
+                                    started_at=enr_started_dt,
+                                    completed_at=enr_completed_dt,
+                                ),
+                                self._build_stage_run(
+                                    company_job_id=job_id,
+                                    batch_id=batch_id,
+                                    stage_name="enrichment",
+                                    status="completed" if report.records else "failed",
+                                    started_at=enr_started_dt,
+                                    completed_at=enr_completed_dt,
+                                    duration_seconds=enr_dur,
+                                    attempt_number=ctx["attempt_number"],
+                                    error_message=http_block.get("error") if not report.records else None,
+                                ),
+                                self._build_stage_run(
+                                    company_job_id=job_id,
+                                    batch_id=batch_id,
+                                    stage_name="browser",
+                                    status=stage_br_status,
+                                    started_at=enr_started_dt,
+                                    completed_at=enr_completed_dt,
+                                    duration_seconds=enr_dur,
+                                    attempt_number=ctx["attempt_number"],
+                                    error_message=browser_block.get("error"),
                                 ),
                             ]
                         )
@@ -1759,9 +2047,28 @@ class IntelligenceWorker:
                                     "claim": rec.normalized_claim,
                                 }
                             )
+                            ev_sheet_rows.append(
+                                build_evidence_sheet_row(
+                                    evidence_id=ref,
+                                    source_row_id=ctx["source_row_id"],
+                                    company_name=ctx["company_name"],
+                                    signal_type=rec.signal_type,
+                                    source_url=rec.source_url,
+                                    collection_method=rec.collection_method,
+                                    evidence_summary=rec.normalized_claim,
+                                    verification_status=rec.verification_status,
+                                    collected_at_iso=ev_collected_iso,
+                                    content_hash=rec.content_hash,
+                                )
+                            )
 
                 ctx["quality_report"] = report
                 ctx["ev_ref_to_db"] = ev_map
+                ctx["evidence_sheet_rows"] = ev_sheet_rows
+                ctx["evidence_status"] = ev_status
+                ctx["browser_verification"] = browser_ver_status
+                ctx["http_stage_status"] = "completed" if http_st == "completed" else "failed"
+                ctx["browser_stage_status"] = stage_br_status
                 ctx["evidence_package"] = {
                     "browser_verified": report.browser_verified,
                     "independent_origin_count": report.independent_origin_count,
@@ -1772,6 +2079,8 @@ class IntelligenceWorker:
                 }
                 return ctx
             except Exception as exc:
+                enr_completed_dt = utc_now()
+                enr_dur = round(max(0.0, time.monotonic() - enr_t0), 3)
                 err_msg = sanitize_pg_text(f"Preparation failed: {exc}")[:4000]
                 logger.warning(
                     "Company signal preparation failed; isolating failure",
@@ -1788,8 +2097,72 @@ class IntelligenceWorker:
                         rr = await session.get(ResearchRun, ctx["research_run_id"])
                         if rr is not None:
                             rr.status = "failed"
-                            rr.completed_at = utc_now()
+                            rr.completed_at = enr_completed_dt
                             rr.failure_reason = err_msg
+                        session.add(
+                            self._build_stage_run(
+                                company_job_id=job_id,
+                                batch_id=batch_id,
+                                stage_name="enrichment",
+                                status="failed",
+                                started_at=enr_started_dt,
+                                completed_at=enr_completed_dt,
+                                duration_seconds=enr_dur,
+                                attempt_number=ctx["attempt_number"],
+                                error_message=err_msg,
+                            )
+                        )
+                if ctx.get("spreadsheet_id"):
+                    fail_ts = format_sheet_timestamp(enr_completed_dt, self._settings.sheet_timezone)
+                    failed_sheet_rows.append(
+                        (
+                            ctx["spreadsheet_id"],
+                            ctx.get("source_worksheet_name"),
+                            ctx["source_row_id"],
+                            build_results_row(
+                                source_row_id=ctx["source_row_id"],
+                                company_name=ctx["company_name"],
+                                website=ctx["website"],
+                                fit="needs_review",
+                                fit_score=0,
+                                confidence_score=0.0,
+                                reasoning="Signal collection failed.",
+                                follow_up_question="",
+                                evidence_urls=[],
+                                key_signals=[],
+                                risks=[],
+                                is_ai_lab=False,
+                                profile_version=ctx["profile_version"],
+                                model="",
+                                evaluated_at_iso=fail_ts,
+                                evidence_status="insufficient",
+                                browser_verification="failed",
+                                processing_status="failed",
+                                last_processed_at_iso=fail_ts,
+                                last_error=err_msg,
+                            ),
+                        )
+                    )
+                    pipeline_run_sheet_rows.setdefault(ctx["spreadsheet_id"], []).append(
+                        build_pipeline_run_sheet_row(
+                            batch_number=effective_batch_num,
+                            run_id=str(ctx["research_run_id"])[:8],
+                            source_row_id=ctx["source_row_id"],
+                            trigger_type=trigger_type,
+                            ingestion_status="completed",
+                            http_status="failed",
+                            browser_status="failed",
+                            evaluation_status="skipped",
+                            sheet_sync_status="skipped",
+                            overall_status="failed",
+                            started_at_iso=format_sheet_timestamp(
+                                ctx["comp_started_dt"], self._settings.sheet_timezone
+                            ),
+                            completed_at_iso=fail_ts,
+                            duration_seconds=round(time.monotonic() - ctx["comp_t0"], 3),
+                            last_error=err_msg,
+                        )
+                    )
                 outcomes.append(
                     JobExecutionOutcome(
                         job_id=job_id,
@@ -1849,6 +2222,8 @@ class IntelligenceWorker:
                 if not budget_ok_chunk:
                     return
 
+                eval_started_dt = utc_now()
+                eval_t0 = time.monotonic()
                 valid_verdicts: dict[str, tuple[CompanyVerdict, str, str, dict[str, Any]]] = {}
                 missing_ctxs: list[dict[str, Any]] = []
                 if len(budget_ok_chunk) > 1 and hasattr(self._judge, "evaluate_batch"):
@@ -1956,24 +2331,95 @@ class IntelligenceWorker:
                         outcomes.append(out)
                         outcome_by_job_id[out.job_id] = out
                     except Exception as exc:
+                        eval_completed_dt = utc_now()
+                        eval_dur = round(max(0.0, time.monotonic() - eval_t0), 3)
+                        err_msg = sanitize_pg_text(str(exc))[:4000]
                         async with self._session_factory() as session:
                             async with session.begin():
                                 job = await self._owns_job(session, c["job_id"], c["claim_generation"])
                                 if job is not None:
                                     job.status = "failed"
-                                    job.last_error = str(exc)[:4000]
+                                    job.last_error = err_msg
                                     job.locked_by = None
                                     job.lease_expires_at = None
+                                session.add(
+                                    self._build_stage_run(
+                                        company_job_id=c["job_id"],
+                                        batch_id=batch_id,
+                                        stage_name="evaluation",
+                                        status="failed",
+                                        started_at=eval_started_dt,
+                                        completed_at=eval_completed_dt,
+                                        duration_seconds=eval_dur,
+                                        attempt_number=c.get("attempt_number", 1),
+                                        error_message=err_msg,
+                                    )
+                                )
+                        if c.get("spreadsheet_id"):
+                            fail_ts = format_sheet_timestamp(
+                                eval_completed_dt, self._settings.sheet_timezone
+                            )
+                            failed_sheet_rows.append(
+                                (
+                                    c["spreadsheet_id"],
+                                    c.get("source_worksheet_name"),
+                                    c["source_row_id"],
+                                    build_results_row(
+                                        source_row_id=c["source_row_id"],
+                                        company_name=c["company_name"],
+                                        website=c["website"],
+                                        fit="needs_review",
+                                        fit_score=0,
+                                        confidence_score=0.0,
+                                        reasoning="LLM evaluation failed.",
+                                        follow_up_question="",
+                                        evidence_urls=[],
+                                        key_signals=[],
+                                        risks=[],
+                                        is_ai_lab=False,
+                                        profile_version=c["profile_version"],
+                                        model="",
+                                        evaluated_at_iso=fail_ts,
+                                        evidence_status=c.get("evidence_status", "partial"),
+                                        browser_verification=c.get("browser_verification", "not_attempted"),
+                                        processing_status="failed",
+                                        last_processed_at_iso=fail_ts,
+                                        last_error=err_msg,
+                                    ),
+                                )
+                            )
+                            pipeline_run_sheet_rows.setdefault(c["spreadsheet_id"], []).append(
+                                build_pipeline_run_sheet_row(
+                                    batch_number=effective_batch_num,
+                                    run_id=str(c["research_run_id"])[:8],
+                                    source_row_id=c["source_row_id"],
+                                    trigger_type=trigger_type,
+                                    ingestion_status="completed",
+                                    http_status=c.get("http_stage_status", "completed"),
+                                    browser_status=c.get("browser_stage_status", "failed"),
+                                    evaluation_status="failed",
+                                    sheet_sync_status="skipped",
+                                    overall_status="failed",
+                                    started_at_iso=format_sheet_timestamp(
+                                        c["comp_started_dt"], self._settings.sheet_timezone
+                                    ),
+                                    completed_at_iso=fail_ts,
+                                    duration_seconds=round(time.monotonic() - c["comp_t0"], 3),
+                                    last_error=err_msg,
+                                )
+                            )
                         out = JobExecutionOutcome(
                             job_id=c["job_id"],
                             source_row_id=c["source_row_id"],
                             status="failed",
-                            error=str(exc),
+                            error=err_msg,
                             research_run_id=c["research_run_id"],
                         )
                         outcomes.append(out)
                         outcome_by_job_id[out.job_id] = out
 
+                eval_completed_dt = utc_now()
+                eval_dur = round(max(0.0, time.monotonic() - eval_t0), 3)
                 for c in budget_ok_chunk:
                     if c["source_row_id"] not in valid_verdicts:
                         continue
@@ -1987,19 +2433,33 @@ class IntelligenceWorker:
                             has_conflicts=c["quality_report"].has_conflicts,
                         )
                     except Exception as exc:
+                        err_msg = sanitize_pg_text(f"Verdict validation failed: {exc}")[:4000]
                         async with self._session_factory() as session:
                             async with session.begin():
                                 job = await self._owns_job(session, c["job_id"], c["claim_generation"])
                                 if job is not None:
                                     job.status = "failed"
-                                    job.last_error = f"Verdict validation failed: {exc}"[:4000]
+                                    job.last_error = err_msg
                                     job.locked_by = None
                                     job.lease_expires_at = None
+                                session.add(
+                                    self._build_stage_run(
+                                        company_job_id=c["job_id"],
+                                        batch_id=batch_id,
+                                        stage_name="evaluation",
+                                        status="failed",
+                                        started_at=eval_started_dt,
+                                        completed_at=eval_completed_dt,
+                                        duration_seconds=eval_dur,
+                                        attempt_number=c.get("attempt_number", 1),
+                                        error_message=err_msg,
+                                    )
+                                )
                         out = JobExecutionOutcome(
                             job_id=c["job_id"],
                             source_row_id=c["source_row_id"],
                             status="failed",
-                            error=f"Verdict validation failed: {exc}",
+                            error=err_msg,
                             research_run_id=c["research_run_id"],
                         )
                         outcomes.append(out)
@@ -2015,6 +2475,21 @@ class IntelligenceWorker:
                         raw_response=raw_resp,
                     )
                     if vid is not None:
+                        async with self._session_factory() as session:
+                            async with session.begin():
+                                session.add(
+                                    self._build_stage_run(
+                                        company_job_id=c["job_id"],
+                                        batch_id=batch_id,
+                                        stage_name="evaluation",
+                                        status="completed",
+                                        started_at=eval_started_dt,
+                                        completed_at=eval_completed_dt,
+                                        duration_seconds=eval_dur,
+                                        attempt_number=c.get("attempt_number", 1),
+                                    )
+                                )
+                        c["eval_stage_status"] = "completed"
                         if not skipped_stale and sid and rvals is not None:
                             sheet_queue.append((c, vid, sid, rvals))
                         out = JobExecutionOutcome(
@@ -2103,71 +2578,130 @@ class IntelligenceWorker:
         if llm_tasks:
             await asyncio.gather(*llm_tasks)
 
-        # Bulk Google Sheets Results write-back grouped by spreadsheet_id (with 1 inline retry).
-        if sheet_queue and self._sheet_writer is not None:
+        # Bulk Google Sheets Results + Sheet1 + Evidence + Pipeline Runs write-back (with 1 inline retry).
+        if (sheet_queue or failed_sheet_rows) and self._sheet_writer is not None:
             by_sheet: dict[str, list[tuple[dict[str, Any], uuid.UUID, list[Any]]]] = {}
             for ctx, vid, sid, rvals in sheet_queue:
                 by_sheet.setdefault(sid, []).append((ctx, vid, rvals))
-            for sid, group in by_sheet.items():
+            failed_by_sheet: dict[str, list[tuple[Optional[str], str, list[Any]]]] = {}
+            for fsid, src_ws, srow_id, rvals in failed_sheet_rows:
+                failed_by_sheet.setdefault(fsid, []).append((src_ws, srow_id, rvals))
+
+            all_sheet_ids = list(dict.fromkeys(list(by_sheet.keys()) + list(failed_by_sheet.keys())))
+            for sid in all_sheet_ids:
+                group = by_sheet.get(sid, [])
+                f_group = failed_by_sheet.get(sid, [])
+                sync_started_dt = utc_now()
+                sync_t0 = time.monotonic()
                 sync_status = "synced"
                 sync_err: Optional[str] = None
                 attempts = 0
+                ev_rows_for_sheet: list[list[Any]] = []
+                for ctx, _, _ in group:
+                    ev_rows_for_sheet.extend(ctx.get("evidence_sheet_rows") or [])
+
+                run_rows_for_sheet = list(pipeline_run_sheet_rows.get(sid, []))
+                sync_done_dt = utc_now()
+                done_ts_str = format_sheet_timestamp(sync_done_dt, self._settings.sheet_timezone)
+                for ctx, _, _ in group:
+                    run_rows_for_sheet.append(
+                        build_pipeline_run_sheet_row(
+                            batch_number=effective_batch_num,
+                            run_id=str(ctx["research_run_id"])[:8],
+                            source_row_id=ctx["source_row_id"],
+                            trigger_type=trigger_type,
+                            ingestion_status="completed",
+                            http_status=ctx.get("http_stage_status", "completed"),
+                            browser_status=ctx.get("browser_stage_status", "completed"),
+                            evaluation_status=ctx.get("eval_stage_status", "completed"),
+                            sheet_sync_status="completed",
+                            overall_status="completed",
+                            started_at_iso=format_sheet_timestamp(
+                                ctx["comp_started_dt"], self._settings.sheet_timezone
+                            ),
+                            completed_at_iso=done_ts_str,
+                            duration_seconds=round(max(0.0, time.monotonic() - ctx["comp_t0"]), 3),
+                            last_error="",
+                        )
+                    )
+
                 for attempt in range(2):
                     attempts = attempt + 1
                     try:
-                        if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
-                            await self._sheet_writer.batch_upsert_verdicts(
-                                spreadsheet_id=sid,
-                                worksheet_name=self._settings.intelligence_writeback_worksheet,
-                                entries=[(ctx["source_row_id"], rvals) for ctx, _, rvals in group],
-                            )
-                        else:
-                            for ctx, _, rvals in group:
-                                await self._sheet_writer.upsert_verdict(
+                        if group:
+                            if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
+                                await self._sheet_writer.batch_upsert_verdicts(
                                     spreadsheet_id=sid,
                                     worksheet_name=self._settings.intelligence_writeback_worksheet,
-                                    source_row_id=ctx["source_row_id"],
-                                    row_values=rvals,
+                                    entries=[(ctx["source_row_id"], rvals) for ctx, _, rvals in group],
                                 )
-                        await self._sync_source_sheet_entries(
+                            else:
+                                for ctx, _, rvals in group:
+                                    await self._sheet_writer.upsert_verdict(
+                                        spreadsheet_id=sid,
+                                        worksheet_name=self._settings.intelligence_writeback_worksheet,
+                                        source_row_id=ctx["source_row_id"],
+                                        row_values=rvals,
+                                    )
+                        source_entries = [
+                            (ctx["source_row_id"], ctx.get("source_worksheet_name"), rvals)
+                            for ctx, _, rvals in group
+                        ] + [(srow_id, src_ws, rvals) for src_ws, srow_id, rvals in f_group]
+                        await self._sync_source_sheet_entries(sid, source_entries)
+                        await self._sync_observability_tabs(
                             sid,
-                            [
-                                (ctx["source_row_id"], ctx.get("source_worksheet_name"), rvals)
-                                for ctx, _, rvals in group
-                            ],
+                            evidence_rows=ev_rows_for_sheet,
+                            pipeline_run_rows=run_rows_for_sheet,
                         )
                         sync_status = "synced"
                         sync_err = None
                         break
                     except Exception as exc:
                         sync_status = "failed"
-                        sync_err = str(exc)[:4000]
+                        sync_err = sanitize_pg_text(str(exc))[:4000]
                         if attempt == 0:
                             await asyncio.sleep(1.5)
+
+                sync_completed_dt = utc_now()
+                sync_dur = round(max(0.0, time.monotonic() - sync_t0), 3)
                 final_wb_status = "written" if sync_status == "synced" else "failed"
-                async with self._session_factory() as session:
-                    async with session.begin():
-                        for ctx, vid, _ in group:
-                            session.add(
-                                SheetSyncLog(
-                                    id=uuid.uuid4(),
-                                    verdict_id=vid,
-                                    source_company_record_id=ctx["source_record_id"],
-                                    status=sync_status,
-                                    attempt_count=attempts,
-                                    last_error=sync_err,
-                                    synced_at=utc_now() if sync_status == "synced" else None,
-                                    created_at=utc_now(),
+                if group:
+                    async with self._session_factory() as session:
+                        async with session.begin():
+                            for ctx, vid, _ in group:
+                                session.add(
+                                    SheetSyncLog(
+                                        id=uuid.uuid4(),
+                                        verdict_id=vid,
+                                        source_company_record_id=ctx["source_record_id"],
+                                        status=sync_status,
+                                        attempt_count=attempts,
+                                        last_error=sync_err,
+                                        synced_at=sync_completed_dt if sync_status == "synced" else None,
+                                        created_at=sync_completed_dt,
+                                    )
                                 )
-                            )
-                            await session.execute(
-                                update(IntelligenceJob)
-                                .where(IntelligenceJob.id == ctx["job_id"])
-                                .values(
-                                    sheet_writeback_status=final_wb_status,
-                                    sheet_written_at=utc_now() if sync_status == "synced" else None,
+                                session.add(
+                                    self._build_stage_run(
+                                        company_job_id=ctx["job_id"],
+                                        batch_id=batch_id,
+                                        stage_name="sheet_sync",
+                                        status="completed" if sync_status == "synced" else "failed",
+                                        started_at=sync_started_dt,
+                                        completed_at=sync_completed_dt,
+                                        duration_seconds=sync_dur,
+                                        attempt_number=attempts,
+                                        error_message=sync_err,
+                                    )
                                 )
-                            )
+                                await session.execute(
+                                    update(IntelligenceJob)
+                                    .where(IntelligenceJob.id == ctx["job_id"])
+                                    .values(
+                                        sheet_writeback_status=final_wb_status,
+                                        sheet_written_at=sync_completed_dt if sync_status == "synced" else None,
+                                    )
+                                )
                 synced_job_ids = {ctx["job_id"] for ctx, _, _ in group}
                 for idx, existing in enumerate(outcomes):
                     if existing.job_id in synced_job_ids:

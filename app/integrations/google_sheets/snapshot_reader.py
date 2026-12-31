@@ -54,6 +54,13 @@ MANAGED_OUTPUT_HEADER_KEYS = frozenset(
         "profile_version",
         "model",
         "evaluated_at",
+        "matching_criteria",
+        "missing_criteria",
+        "evidence_status",
+        "browser_verification",
+        "processing_status",
+        "last_processed_at",
+        "last_error",
     }
 )
 

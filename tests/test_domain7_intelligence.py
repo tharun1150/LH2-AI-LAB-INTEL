@@ -332,6 +332,7 @@ async def db_factory(_migrated_schema):
                 await session.execute(
                     text(
                         "TRUNCATE TABLE "
+                        "stage_runs, batches, "
                         "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, signal_tasks, research_runs, "
                         "target_profile_versions, target_profiles, "
                         "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "

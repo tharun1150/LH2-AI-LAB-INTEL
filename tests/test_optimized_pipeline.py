@@ -233,6 +233,7 @@ async def opt_db_factory(_opt_migrated_schema):
                 await session.execute(
                     text(
                         "TRUNCATE TABLE "
+                        "stage_runs, batches, "
                         "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, signal_tasks, research_runs, "
                         "target_profile_versions, target_profiles, "
                         "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
@@ -399,9 +400,19 @@ async def test_optimized_batch_retries_only_missing_company_and_bulk_syncs_sheet
     assert sorted(writer.written_ids) == ["CMP-001", "CMP-002", "CMP-003"]
 
     async with opt_db_factory() as session:
+        from app.models.company_intelligence import PipelineBatch, StageRun
+
         assert (await session.execute(select(func.count(Verdict.id)))).scalar_one() == 3
         assert (await session.execute(select(func.count(SheetSyncLog.id)).where(SheetSyncLog.status == "synced"))).scalar_one() == 3
         assert (await session.execute(select(func.count(IntelligenceJob.id)).where(IntelligenceJob.status == "completed"))).scalar_one() == 3
+        batches = (await session.execute(select(PipelineBatch))).scalars().all()
+        assert len(batches) == 1
+        assert batches[0].status == "completed"
+        assert batches[0].total_companies == 3
+        assert batches[0].completed_companies == 3
+        assert float(batches[0].duration_seconds or 0.0) >= 0.0
+        stages = (await session.execute(select(StageRun.stage_name))).scalars().all()
+        assert set(stages) >= {"enrichment", "browser", "evaluation", "sheet_sync"}
 
 
 def test_smart_evidence_trimming_prioritizes_verified_independent_items() -> None:
@@ -683,7 +694,7 @@ async def test_in_row_source_sheet_writeback_and_loop_protection() -> None:
         [],
         ["company_name", "website_url", "linkedin_url", "Company ID", ""] + IN_ROW_OUTPUT_HEADERS,
         ["Sarvam AI", "https://www.sarvam.ai", "https://linkedin.com/company/sarvam-ai", "CMP-001", ""]
-        + ["fit", "81", "0.9", "Strong fit", "GPUs?", "https://www.sarvam.ai", "LLM", "None", "True", "1", "gemini-3.1-flash-lite", "2026-12-31"],
+        + ["x"] * len(IN_ROW_OUTPUT_HEADERS),
     ]
     snap_before = parse_sheet_values(
         spreadsheet_id="s1",
@@ -728,7 +739,7 @@ async def test_in_row_source_sheet_writeback_and_loop_protection() -> None:
     assert matched == 1
     body = values_api.batchUpdate.call_args.kwargs["body"]
     ranges = [d["range"] for d in body["data"]]
-    assert ranges == ["'Sheet1'!F4:Q4", "'Sheet1'!F5:Q5"]
+    assert ranges == ["'Sheet1'!F4:X4", "'Sheet1'!F5:X5"]
 
 
 @pytest.mark.asyncio
@@ -793,3 +804,133 @@ def test_sanitize_pg_json_strips_nul_bytes_and_lone_surrogates() -> None:
     cleaned = sanitize_pg_json(dirty)
     assert "\x00" not in str(cleaned)
     assert "Databricks saw 30\u201340%" == cleaned["http"]["pages"][0]["text"]
+
+
+def test_ist_timestamps_criteria_breakdown_and_blocked_browser_statuses() -> None:
+    from datetime import datetime, timezone
+    from app.core.target_profile import DEFAULT_TARGET_PROFILE
+    from app.enrich.browser import _detect_blocked_reason
+    from app.integrations.google_sheets.writer import (
+        EVIDENCE_HEADERS,
+        PIPELINE_RUNS_HEADERS,
+        build_evidence_sheet_row,
+        build_pipeline_run_sheet_row,
+        format_sheet_timestamp,
+    )
+    from app.judge import (
+        CompanyVerdict,
+        derive_browser_verification_status,
+        derive_evidence_status,
+        extract_criteria_lists,
+    )
+
+    utc_dt = datetime(2026, 12, 31, 13, 12, 17, tzinfo=timezone.utc)
+    assert format_sheet_timestamp(utc_dt, "Asia/Kolkata") == "2026-12-31T18:42:17+05:30"
+
+    assert _detect_blocked_reason(403, "Forbidden", "") == "Blocked HTTP 403 by target site"
+    assert _detect_blocked_reason(200, "Just a moment...", "Verify you are human") is not None
+    assert _detect_blocked_reason(200, "Sarvam AI", "Enterprise AI platform") is None
+
+    assert derive_browser_verification_status("completed", True) == "verified"
+    assert derive_browser_verification_status("blocked", False) == "blocked"
+    assert derive_browser_verification_status("failed", False) == "failed"
+    assert derive_browser_verification_status(None, False) == "not_attempted"
+
+    assert derive_evidence_status(sufficient_evidence=True, browser_verified=True, independent_origin_count=2) == "complete"
+    assert derive_evidence_status(sufficient_evidence=True, browser_verified=False, independent_origin_count=1) == "partial"
+    assert derive_evidence_status(sufficient_evidence=False, browser_verified=False, independent_origin_count=0) == "insufficient"
+
+    v = CompanyVerdict.model_validate(
+        {
+            "is_ai_lab": True,
+            "category": "applied_ai",
+            "confidence": 0.9,
+            "summary": "Matches core AI & B2B.",
+            "criterion_assessments": [
+                {"criterion": "core_ai_product", "assessment": "supported", "score": 90},
+                {"criterion": "b2b_enterprise_readiness", "assessment": "partially_supported", "score": 65},
+                {"criterion": "technical_depth", "assessment": "unknown", "score": 0},
+                {"criterion": "market_traction", "assessment": "unsupported", "score": 10},
+            ],
+            "follow_up_question": "Tech architecture?",
+        }
+    )
+    matching, missing = extract_criteria_lists(v, DEFAULT_TARGET_PROFILE)
+    assert matching == ["Core AI Product or Research", "B2B & Enterprise Readiness"]
+    assert missing == ["Technical Depth & Research Signals", "Independent Market & News Signals"]
+
+    ev_row = build_evidence_sheet_row(
+        evidence_id="EV-001",
+        source_row_id="CMP-001",
+        company_name="Sarvam AI",
+        signal_type="ai_product",
+        source_url="https://www.sarvam.ai",
+        collection_method="playwright",
+        evidence_summary="Rendered product overview",
+        verification_status="verified",
+        collected_at_iso="2026-12-31T18:42:17+05:30",
+        content_hash="abc123def456",
+    )
+    assert len(ev_row) == len(EVIDENCE_HEADERS)
+
+    run_row = build_pipeline_run_sheet_row(
+        batch_number="BATCH-20261231-001",
+        run_id="RUN-001",
+        source_row_id="CMP-001",
+        trigger_type="on_demand",
+        ingestion_status="completed",
+        http_status="completed",
+        browser_status="completed",
+        evaluation_status="completed",
+        sheet_sync_status="completed",
+        overall_status="completed",
+        started_at_iso="2026-12-31T18:40:00+05:30",
+        completed_at_iso="2026-12-31T18:40:35+05:30",
+        duration_seconds=35.0,
+    )
+    assert len(run_row) == len(PIPELINE_RUNS_HEADERS)
+
+
+@pytest.mark.asyncio
+async def test_evidence_and_pipeline_runs_tabs_upsert_and_append() -> None:
+    values_api = MagicMock()
+    values_api.get.side_effect = [
+        MagicMock(execute=lambda: {"values": []}),  # Evidence header check
+        MagicMock(execute=lambda: {"values": [["Evidence ID", "Company ID"], ["EV-001", "CMP-001"]]}),
+        MagicMock(execute=lambda: {"values": []}),  # Pipeline Runs header check
+    ]
+    batch_update_mock = MagicMock(execute=lambda: {})
+    append_mock = MagicMock(execute=lambda: {})
+    update_mock = MagicMock(execute=lambda: {})
+    values_api.batchUpdate.return_value = batch_update_mock
+    values_api.append.return_value = append_mock
+    values_api.update.return_value = update_mock
+
+    sheets_svc = MagicMock()
+    sheets_svc.spreadsheets.return_value.get.return_value.execute.return_value = {
+        "sheets": [{"properties": {"title": "Evidence"}}, {"properties": {"title": "Pipeline Runs"}}]
+    }
+    sheets_svc.spreadsheets.return_value.values.return_value = values_api
+    factory = MagicMock()
+    factory.build_sheets_writer_service.return_value = sheets_svc
+
+    writer = GoogleSheetsVerdictWriter(client_factory=factory, max_retries=0)
+    ev_count = await writer.batch_upsert_evidence_rows(
+        spreadsheet_id="s1",
+        worksheet_name="Evidence",
+        rows=[
+            ["EV-001", "CMP-001", "Sarvam AI", "product", "https://sarvam.ai", "playwright", "Updated", "verified", "2026-12-31T18:42:17+05:30", "hash1"],
+            ["EV-002", "CMP-001", "Sarvam AI", "news", "https://news.example", "rss", "New item", "verified", "2026-12-31T18:42:17+05:30", "hash2"],
+        ],
+    )
+    assert ev_count == 2
+    values_api.batchUpdate.assert_called_once()
+    assert values_api.append.call_count == 1
+
+    run_count = await writer.batch_append_pipeline_runs(
+        spreadsheet_id="s1",
+        worksheet_name="Pipeline Runs",
+        rows=[["BATCH-1", "RUN-1", "CMP-001", "on_demand", "completed", "completed", "completed", "completed", "completed", "completed", "t1", "t2", 12.5, ""]],
+    )
+    assert run_count == 1
+    assert values_api.append.call_count == 2

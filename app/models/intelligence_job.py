@@ -65,6 +65,11 @@ class IntelligenceJob(Base):
     outbox_event_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("outbox_events.id", ondelete="RESTRICT"), nullable=False
     )
+    batch_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("batches.id", ondelete="SET NULL", name="fk_intelligence_jobs_batch"),
+        nullable=True,
+    )
     job_type: Mapped[str] = mapped_column(String(50), nullable=False)
     input_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     profile_version: Mapped[int] = mapped_column(

@@ -333,3 +333,114 @@ class SheetSyncLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )
+
+
+class PipelineBatch(Base):
+    __tablename__ = "batches"
+    __table_args__ = (
+        CheckConstraint(
+            "trigger_type IN ('scheduled', 'manual', 'on_demand')",
+            name="trigger_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'completed_with_errors', 'failed', 'cancelled')",
+            name="status",
+        ),
+        Index("idx_batches_started_at", text("started_at DESC")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    batch_number: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    trigger_type: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="on_demand", server_default="on_demand"
+    )
+    status: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="running", server_default="running"
+    )
+    total_companies: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    new_companies: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    changed_companies: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    unchanged_companies: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    completed_companies: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    failed_companies: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    needs_review: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    duration_seconds: Mapped[Optional[float]] = mapped_column(
+        Numeric(12, 3), nullable=True
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
+    )
+
+
+class StageRun(Base):
+    __tablename__ = "stage_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "stage_name IN ('ingestion', 'enrichment', 'http', 'rss', 'browser', 'evaluation', 'sheet_sync')",
+            name="stage_name",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'failed', 'blocked', 'skipped')",
+            name="status",
+        ),
+        CheckConstraint("attempt_number >= 1", name="attempt_positive"),
+        Index("idx_stage_runs_job_stage", "company_job_id", "stage_name"),
+        Index("idx_stage_runs_batch_id", "batch_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    company_job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("intelligence_jobs.id", ondelete="CASCADE", name="fk_stage_runs_job"),
+        nullable=False,
+    )
+    batch_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("batches.id", ondelete="SET NULL", name="fk_stage_runs_batch"),
+        nullable=True,
+    )
+    stage_name: Mapped[str] = mapped_column(String(50), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="pending", server_default="pending"
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    duration_seconds: Mapped[Optional[float]] = mapped_column(
+        Numeric(12, 3), nullable=True
+    )
+    attempt_number: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
+    )

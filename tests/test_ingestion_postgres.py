@@ -125,6 +125,7 @@ async def _clean_tables(db_session_factory):
             await session.execute(
                 text(
                     "TRUNCATE TABLE "
+                    "stage_runs, batches, "
                     "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, signal_tasks, research_runs, "
                     "target_profile_versions, target_profiles, "
                     "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
@@ -152,7 +153,7 @@ async def _seed_source(factory) -> DataSource:
             return source
 
 
-async def test_alembic_roundtrip_creates_all_23_tables(db_session_factory) -> None:
+async def test_alembic_roundtrip_creates_all_25_tables(db_session_factory) -> None:
     expected = {
         "data_sources",
         "source_channels",
@@ -177,6 +178,8 @@ async def test_alembic_roundtrip_creates_all_23_tables(db_session_factory) -> No
         "sheet_sync_logs",
         "target_profiles",
         "target_profile_versions",
+        "batches",
+        "stage_runs",
     }
     async with db_session_factory() as session:
         result = await session.execute(

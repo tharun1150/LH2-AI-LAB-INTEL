@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     intelligence_max_llm_calls_per_company_day: int = Field(default=3, ge=1)
     intelligence_writeback_worksheet: str = "Results"
     intelligence_writeback_source_sheet: bool = True
+    intelligence_evidence_worksheet: str = "Evidence"
+    intelligence_runs_worksheet: str = "Pipeline Runs"
+    sheet_timezone: str = "Asia/Kolkata"
     intelligence_writeback_enabled: bool = True
     company_requirements_path: str = "company_requirements.txt"
 
