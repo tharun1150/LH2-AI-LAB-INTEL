@@ -528,9 +528,9 @@ async def trigger_pipeline_run(
             {
                 "run_id": str(r.run_id) if r.run_id else None,
                 "status": r.status,
-                "rows_received": r.rows_received,
-                "rows_new": r.rows_new,
-                "rows_modified": r.rows_modified,
+                "rows_received": r.summary.rows_received if r.summary else 0,
+                "rows_new": r.summary.rows_new if r.summary else 0,
+                "rows_modified": r.summary.rows_modified if r.summary else 0,
                 "error": r.error,
             }
             for r in reconcile_outcomes

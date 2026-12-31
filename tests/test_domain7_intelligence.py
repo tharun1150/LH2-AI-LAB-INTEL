@@ -655,12 +655,32 @@ async def test_on_demand_pipeline_run_endpoint_requires_key_and_executes(db_fact
                 )
             )
 
+    from app.modules.ingestion.services.reconciliation_service import ReconciliationOutcome
+    from app.modules.ingestion.services.synchronisation_service import SyncSummary
+
     class _DummyReconciler:
         def __init__(self, session_factory, settings=None) -> None:
             pass
 
         async def drain(self, *, max_items: int = 50, max_seconds: float = 60.0):
-            return []
+            return [
+                ReconciliationOutcome(
+                    run_id=uuid.uuid4(),
+                    source_id=uuid.uuid4(),
+                    status="completed",
+                    summary=SyncSummary(
+                        rows_received=2,
+                        rows_valid=2,
+                        rows_invalid=0,
+                        rows_new=2,
+                        rows_modified=0,
+                        rows_unchanged=0,
+                        rows_missing=0,
+                        deactivated_count=0,
+                        outbox_events_created=2,
+                    ),
+                )
+            ]
 
     class _DummyIntel:
         def __init__(self, session_factory, settings=None) -> None:
@@ -692,6 +712,8 @@ async def test_on_demand_pipeline_run_endpoint_requires_key_and_executes(db_fact
             assert ok.status_code == 200
             payload = ok.json()
             assert payload["sources_enqueued"] == 1
+            assert payload["reconciled"][0]["rows_received"] == 2
+            assert payload["reconciled"][0]["rows_new"] == 2
             assert payload["outbox_dispatched"] == 0
             assert payload["research_skipped_reason"] is None
     finally:

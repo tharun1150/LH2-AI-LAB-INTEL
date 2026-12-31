@@ -41,7 +41,7 @@ async def run_browser_verification(
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--single-process"],
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
             try:
                 context = await browser.new_context()
