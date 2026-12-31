@@ -296,7 +296,7 @@ class GeminiJudge:
         self,
         *,
         api_key: Optional[str],
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.1-flash-lite",
         timeout_seconds: int = 60,
         max_evidence_chars: int = 16000,
         max_inline_rate_limit_wait_seconds: int = 15,

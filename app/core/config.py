@@ -61,7 +61,7 @@ class Settings(BaseSettings):
 
     # Company Intelligence Agent (Gemini + Playwright + News RSS)
     gemini_api_key: Optional[str] = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.1-flash-lite"
     gemini_api_timeout_seconds: int = Field(default=60, ge=5)
     intelligence_max_evidence_chars: int = Field(default=16000, ge=1000)
     intelligence_max_jobs_per_run: int = Field(default=10, ge=1)
@@ -85,7 +85,7 @@ class Settings(BaseSettings):
     # Distinct free-tier LLM fallback providers (1 key per provider; never rotate duplicate accounts)
     groq_api_key: Optional[str] = None
     groq_base_url: str = "https://api.groq.com/openai/v1"
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     groq_rpm_limit: int = Field(default=20, ge=1)
     groq_tpm_limit: int = Field(default=100000, ge=1000)
     groq_daily_limit: int = Field(default=1000, ge=1)
@@ -99,7 +99,7 @@ class Settings(BaseSettings):
 
     openrouter_api_key: Optional[str] = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free"
+    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
     openrouter_rpm_limit: int = Field(default=15, ge=1)
     openrouter_tpm_limit: int = Field(default=100000, ge=1000)
     openrouter_daily_limit: int = Field(default=200, ge=1)
