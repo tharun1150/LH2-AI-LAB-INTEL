@@ -729,3 +729,57 @@ async def test_in_row_source_sheet_writeback_and_loop_protection() -> None:
     body = values_api.batchUpdate.call_args.kwargs["body"]
     ranges = [d["range"] for d in body["data"]]
     assert ranges == ["'Sheet1'!F4:Q4", "'Sheet1'!F5:Q5"]
+
+
+@pytest.mark.asyncio
+async def test_ewma_latency_routing_prefers_fast_providers_and_keeps_slow_as_backup() -> None:
+    class _TimedJudge:
+        def __init__(self, name: str, model: str, err: Exception | None = None) -> None:
+            self.provider_name = name
+            self.provider_model = model
+            self._err = err
+
+        async def evaluate(self, **kwargs):
+            if self._err:
+                raise self._err
+            return LLMCallResult(
+                provider_name=self.provider_name,
+                provider_model=self.provider_model,
+                provider_request_id="t1",
+                raw_response={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            )
+
+    fast_state = ProviderQuotaState("gemini", "g1", 20, 200000, 100, tier=1)
+    fast_state.record_success(4800.0)
+    slow_state = ProviderQuotaState("openrouter", "slow-model", 20, 100000, 200, tier=1)
+    slow_state.record_success(150000.0)
+
+    gw = QuotaAwareLLMGateway(
+        [
+            (_TimedJudge("openrouter", "slow-model"), slow_state),
+            (_TimedJudge("gemini", "g1"), fast_state),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    providers_used = [
+        (
+            await gw.evaluate(
+                company_name="Acme", website="https://acme.ai", evidence_package={}, profile_version=1
+            )
+        ).provider_name
+        for _ in range(3)
+    ]
+    assert providers_used == ["gemini", "gemini", "gemini"]
+
+    # When fast lane hits rate limit, slow provider seamlessly handles fallback.
+    fallback_gw = QuotaAwareLLMGateway(
+        [
+            (_TimedJudge("gemini", "g1", RateLimitLLMError("429", retry_after_seconds=60)), fast_state),
+            (_TimedJudge("openrouter", "slow-model"), slow_state),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    res = await fallback_gw.evaluate(
+        company_name="Acme", website="https://acme.ai", evidence_package={}, profile_version=1
+    )
+    assert res.provider_name == "openrouter"

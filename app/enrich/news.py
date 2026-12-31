@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import xml.etree.ElementTree as ET
@@ -89,11 +90,11 @@ async def fetch_company_news(
     company_name: str,
     *,
     max_items: int = 5,
-    timeout_seconds: float = 12.0,
+    timeout_seconds: float = 6.5,
     fetch_articles: bool = True,
     topic_keywords: Optional[tuple[str, ...]] = None,
 ) -> list[NewsItem]:
-    """Signal S2: Discover public news via RSS using requirements keywords + broad fallback."""
+    """Signal S2: Discover public news via RSS using requirements keywords + parallel article fetches."""
     try:
         async with httpx.AsyncClient(
             follow_redirects=True,
@@ -111,19 +112,30 @@ async def fetch_company_news(
                 if raw_elems:
                     break
 
-            items: list[NewsItem] = []
+            parsed_entries: list[tuple[str, str, str, str]] = []
             for elem in raw_elems:
                 title = (elem.findtext("title") or "").strip()
                 link = (elem.findtext("link") or "").strip()
                 pub_date = (elem.findtext("pubDate") or "").strip()
                 source_el = elem.find("source")
                 source = (source_el.text or "").strip() if source_el is not None else ""
-                if not title or not link:
-                    continue
-                canonical_url = link
-                excerpt = ""
-                if fetch_articles:
-                    canonical_url, excerpt = await _fetch_article_excerpt(client, link)
+                if title and link:
+                    parsed_entries.append((title, link, pub_date, source))
+
+            if fetch_articles and parsed_entries:
+                article_results = await asyncio.gather(
+                    *(_fetch_article_excerpt(client, link) for _, link, _, _ in parsed_entries),
+                    return_exceptions=True,
+                )
+            else:
+                article_results = [(link, "") for _, link, _, _ in parsed_entries]
+
+            items: list[NewsItem] = []
+            for (title, link, pub_date, source), art_res in zip(parsed_entries, article_results):
+                if isinstance(art_res, Exception):
+                    canonical_url, excerpt = link, ""
+                else:
+                    canonical_url, excerpt = art_res
                 origin = compute_origin_group(title, source, canonical_url)
                 items.append(
                     NewsItem(

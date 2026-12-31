@@ -46,6 +46,7 @@ class ProviderQuotaState:
     failure_count: int = 0
     rate_limit_count: int = 0
     total_latency_ms: float = 0.0
+    ewma_latency_ms: Optional[float] = None
 
     def _prune(self, now: float) -> None:
         cutoff = now - 60.0
@@ -99,7 +100,12 @@ class ProviderQuotaState:
     def record_success(self, latency_ms: float = 0.0) -> None:
         self.consecutive_failures = 0
         self.success_count += 1
-        self.total_latency_ms += max(0.0, latency_ms)
+        clamped = max(0.0, latency_ms)
+        self.total_latency_ms += clamped
+        if self.ewma_latency_ms is None:
+            self.ewma_latency_ms = clamped
+        else:
+            self.ewma_latency_ms = round(0.4 * clamped + 0.6 * self.ewma_latency_ms, 1)
 
     def record_rate_limit(self, now: float, retry_after_seconds: float) -> None:
         self.consecutive_failures += 1
@@ -173,6 +179,7 @@ class QuotaAwareLLMGateway:
                 "avg_latency_ms": round(
                     state.total_latency_ms / max(1, state.success_count + state.failure_count), 1
                 ),
+                "ewma_latency_ms": state.ewma_latency_ms,
                 "consecutive_failures": state.consecutive_failures,
                 "cooldown_remaining_s": round(state.cooldown_remaining(now), 2),
             }
@@ -215,6 +222,7 @@ class QuotaAwareLLMGateway:
                 for tier in sorted(all_by_tier.keys()):
                     group = all_by_tier[tier]
                     cursor = self._tier_cursors.get(tier, 0) % len(group)
+                    ready_candidates: list[tuple[int, CompanyJudge, ProviderQuotaState]] = []
                     for offset in range(len(group)):
                         idx = (cursor + offset) % len(group)
                         judge, state = group[idx]
@@ -222,11 +230,34 @@ class QuotaAwareLLMGateway:
                             continue
                         ok, wait_s = state.can_accept(now, estimated_tokens, batch_size=batch_size)
                         if ok:
-                            state.reserve(now, estimated_tokens)
-                            self._tier_cursors[tier] = (idx + 1) % len(group)
-                            return judge, state
-                        if shortest_wait is None or wait_s < shortest_wait:
+                            ready_candidates.append((idx, judge, state))
+                        elif shortest_wait is None or wait_s < shortest_wait:
                             shortest_wait = wait_s
+
+                    if ready_candidates:
+                        measured = [
+                            st.ewma_latency_ms
+                            for _, _, st in ready_candidates
+                            if st.ewma_latency_ms is not None
+                        ]
+                        chosen: tuple[int, CompanyJudge, ProviderQuotaState]
+                        if measured:
+                            fastest = min(measured)
+                            fast_cutoff = max(15000.0, fastest * 3.0)
+                            fast_lane = [
+                                c
+                                for c in ready_candidates
+                                if c[2].ewma_latency_ms is None or c[2].ewma_latency_ms <= fast_cutoff
+                            ]
+                            chosen = fast_lane[0] if fast_lane else min(
+                                ready_candidates, key=lambda c: c[2].ewma_latency_ms or 0.0
+                            )
+                        else:
+                            chosen = ready_candidates[0]
+                        chosen_idx, chosen_judge, chosen_state = chosen
+                        chosen_state.reserve(now, estimated_tokens)
+                        self._tier_cursors[tier] = (chosen_idx + 1) % len(group)
+                        return chosen_judge, chosen_state
 
                 # If batch_size > 1 and all batch-capable providers are cooling down,
                 # allow caller to drop down to single-item local backup immediately if ready.

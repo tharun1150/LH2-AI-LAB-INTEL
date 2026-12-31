@@ -1484,8 +1484,8 @@ class IntelligenceWorker:
         cache = DomainCache(ttl_seconds=float(self._settings.intelligence_domain_cache_ttl_seconds))
         domain_limiter = PerDomainLimiter(max_per_domain=self._settings.intelligence_per_domain_concurrency)
         adaptive_limiter = AdaptiveConcurrencyController(
-            min_limit=2,
-            initial_limit=min(8, self._settings.intelligence_http_max_concurrency),
+            min_limit=4,
+            initial_limit=min(12, self._settings.intelligence_http_max_concurrency),
             max_limit=self._settings.intelligence_http_max_concurrency,
         )
         use_default_fetcher = self._evidence_fetcher is default_signal_collector
@@ -1771,70 +1771,10 @@ class IntelligenceWorker:
             }
             return ctx
 
-        prepared = await asyncio.gather(
-            *(_prepare_one(jid, gen, browser_pool if use_default_fetcher else None) for jid, gen in claimed),
-            return_exceptions=False,
-        )
-
-        for ctx in prepared:
-            if ctx is None:
-                continue
-            report = ctx["quality_report"]
-            if not report.sufficient_evidence:
-                v = CompanyVerdict(
-                    is_ai_lab=False,
-                    fit="insufficient_data",
-                    fit_score=0,
-                    category="not_ai",
-                    confidence=0.1,
-                    summary="Insufficient verified public evidence collected across signals.",
-                    reasoning=(
-                        "No usable evidence passed quality checks. "
-                        f"Quality flags: {list(report.quality_flags)}."
-                    ),
-                    missing_information=["Accessible official website content", "Independent external signals"],
-                    follow_up_question=f"Can you confirm the active public website for {ctx['company_name']}?",
-                    evidence_ids=[],
-                )
-                dec = FinalVerdictDecision(
-                    fit="insufficient_data",
-                    fit_score=0,
-                    backend_score=0.0,
-                    confidence_label="low",
-                    confidence_score=0.1,
-                    cited_evidence_ids=(),
-                )
-                vid, sid, rvals, skipped_stale = await self._persist_verdict_only(
-                    ctx=ctx,
-                    verdict=v,
-                    decision=dec,
-                    llm_provider="deterministic",
-                    llm_model="evidence_gate",
-                    raw_response=None,
-                )
-                if vid is not None:
-                    if not skipped_stale and sid and rvals is not None:
-                        sheet_queue.append((ctx, vid, sid, rvals))
-                    outcomes.append(
-                        JobExecutionOutcome(
-                            job_id=ctx["job_id"],
-                            source_row_id=ctx["source_row_id"],
-                            status="completed",
-                            sheet_writeback_status="skipped" if skipped_stale else "pending",
-                            research_run_id=ctx["research_run_id"],
-                            verdict_id=vid,
-                        )
-                    )
-            else:
-                eligible.append(ctx)
-
         batch_size = max(1, self._settings.intelligence_llm_batch_size)
-        chunks = [eligible[start : start + batch_size] for start in range(0, len(eligible), batch_size)]
         llm_sem = asyncio.Semaphore(max(1, self._settings.intelligence_llm_max_concurrency))
         rate_limited_event = asyncio.Event()
-        outcome_by_job_id: dict[uuid.UUID, JobExecutionOutcome] = {
-            o.job_id: o for o in outcomes
-        }
+        outcome_by_job_id: dict[uuid.UUID, JobExecutionOutcome] = {}
 
         async def _process_chunk(chunk: list[dict[str, Any]]) -> None:
             async with llm_sem:
@@ -2058,8 +1998,80 @@ class IntelligenceWorker:
                         outcomes.append(out)
                         outcome_by_job_id[out.job_id] = out
 
-        if chunks:
-            await asyncio.gather(*(_process_chunk(ch) for ch in chunks))
+        # Overlap scraping and LLM evaluation: dispatch each batch of 5 immediately as companies finish scraping.
+        prepare_tasks = [
+            asyncio.create_task(
+                _prepare_one(jid, gen, browser_pool if use_default_fetcher else None)
+            )
+            for jid, gen in claimed
+        ]
+        ready_buffer: list[dict[str, Any]] = []
+        llm_tasks: list[asyncio.Task[None]] = []
+        for finished in asyncio.as_completed(prepare_tasks):
+            ctx = await finished
+            if ctx is None:
+                continue
+            report = ctx["quality_report"]
+            if not report.sufficient_evidence:
+                v = CompanyVerdict(
+                    is_ai_lab=False,
+                    fit="insufficient_data",
+                    fit_score=0,
+                    category="not_ai",
+                    confidence=0.1,
+                    summary="Insufficient verified public evidence collected across signals.",
+                    reasoning=(
+                        "No usable evidence passed quality checks. "
+                        f"Quality flags: {list(report.quality_flags)}."
+                    ),
+                    missing_information=[
+                        "Accessible official website content",
+                        "Independent external signals",
+                    ],
+                    follow_up_question=f"Can you confirm the active public website for {ctx['company_name']}?",
+                    evidence_ids=[],
+                )
+                dec = FinalVerdictDecision(
+                    fit="insufficient_data",
+                    fit_score=0,
+                    backend_score=0.0,
+                    confidence_label="low",
+                    confidence_score=0.1,
+                    cited_evidence_ids=(),
+                )
+                vid, sid, rvals, skipped_stale = await self._persist_verdict_only(
+                    ctx=ctx,
+                    verdict=v,
+                    decision=dec,
+                    llm_provider="deterministic",
+                    llm_model="evidence_gate",
+                    raw_response=None,
+                )
+                if vid is not None:
+                    if not skipped_stale and sid and rvals is not None:
+                        sheet_queue.append((ctx, vid, sid, rvals))
+                    out = JobExecutionOutcome(
+                        job_id=ctx["job_id"],
+                        source_row_id=ctx["source_row_id"],
+                        status="completed",
+                        sheet_writeback_status="skipped" if skipped_stale else "pending",
+                        research_run_id=ctx["research_run_id"],
+                        verdict_id=vid,
+                    )
+                    outcomes.append(out)
+                    outcome_by_job_id[out.job_id] = out
+            else:
+                ready_buffer.append(ctx)
+                if len(ready_buffer) >= batch_size:
+                    chunk = ready_buffer[:batch_size]
+                    ready_buffer = ready_buffer[batch_size:]
+                    llm_tasks.append(asyncio.create_task(_process_chunk(chunk)))
+
+        if ready_buffer:
+            llm_tasks.append(asyncio.create_task(_process_chunk(ready_buffer)))
+
+        if llm_tasks:
+            await asyncio.gather(*llm_tasks)
 
         # Bulk Google Sheets Results write-back grouped by spreadsheet_id (with 1 inline retry).
         if sheet_queue and self._sheet_writer is not None:

@@ -73,13 +73,13 @@ class Settings(BaseSettings):
     company_requirements_path: str = "company_requirements.txt"
 
     # Optimised concurrency, caching, LLM quota gateway, and batching
-    intelligence_http_max_concurrency: int = Field(default=10, ge=1, le=64)
+    intelligence_http_max_concurrency: int = Field(default=16, ge=1, le=64)
     intelligence_per_domain_concurrency: int = Field(default=2, ge=1, le=8)
-    intelligence_browser_max_pages: int = Field(default=3, ge=1, le=16)
+    intelligence_browser_max_pages: int = Field(default=5, ge=1, le=16)
     intelligence_domain_cache_ttl_seconds: int = Field(default=21600, ge=0)
     intelligence_llm_batch_size: int = Field(default=5, ge=1, le=15)
-    intelligence_wave_size: int = Field(default=25, ge=1, le=100)
-    intelligence_llm_max_concurrency: int = Field(default=3, ge=1, le=10)
+    intelligence_wave_size: int = Field(default=20, ge=1, le=100)
+    intelligence_llm_max_concurrency: int = Field(default=4, ge=1, le=10)
     gemini_rpm_limit: int = Field(default=10, ge=1)
     gemini_tpm_limit: int = Field(default=200000, ge=1000)
 

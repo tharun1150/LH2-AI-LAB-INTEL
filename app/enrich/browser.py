@@ -104,7 +104,7 @@ class SharedBrowserPool:
         url: str,
         *,
         max_chars: int = 4000,
-        timeout_ms: int = 20000,
+        timeout_ms: int = 15000,
         deep_if_thin: bool = True,
         thin_threshold_chars: int = 200,
         force_deep: bool = False,
