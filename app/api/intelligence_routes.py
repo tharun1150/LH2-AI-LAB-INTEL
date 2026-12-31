@@ -1,5 +1,6 @@
 import uuid
 from collections.abc import AsyncIterator
+from datetime import timezone
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
@@ -9,17 +10,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.security import require_admin_api_key
+from app.database.base import utc_now
 from app.database.session import get_session_factory
+from app.integrations.google_sheets.writer import format_sheet_timestamp
+from app.judge import derive_browser_verification_status
 from app.models.company_intelligence import (
     EvidenceRecord,
+    PipelineBatch,
     ResearchRun,
     SheetSyncLog,
     SignalTask,
     Verdict,
     VerdictEvidence,
 )
+from app.models.ingestion_run import IngestionRun
 from app.models.intelligence_job import IntelligenceJob
 from app.models.source_company_record import SourceCompanyRecord
+from app.models.spreadsheet_source import DataSource
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
 from app.modules.ingestion.workers.outbox_worker import OutboxWorker
@@ -539,4 +546,499 @@ async def trigger_pipeline_run(
         "sheet_retries_synced": sheet_retries_synced,
         "intelligence_runs": intelligence_outcomes,
         "research_skipped_reason": research_skipped_reason,
+    }
+
+
+def _extract_assessment_lists(assessments: Any) -> tuple[list[str], list[str]]:
+    matching: list[str] = []
+    missing: list[str] = []
+    if not isinstance(assessments, list):
+        return matching, missing
+    for item in assessments:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("criterion") or "").strip()
+        status_val = str(item.get("status") or "").strip().lower()
+        if not label:
+            continue
+        if status_val in {"met", "partial"}:
+            matching.append(label)
+        elif status_val in {"not_met", "unknown"}:
+            missing.append(label)
+    return matching, missing
+
+
+@router.get("/dashboard/live")
+async def get_live_dashboard(
+    fit: Optional[
+        Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
+    ] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    limit: int = Query(default=250, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    session: AsyncSession = Depends(get_api_db_session),
+    settings: Settings = Depends(get_runtime_settings),
+) -> dict[str, Any]:
+    """Return live Google Sheet sync telemetry, row change counts, ETA, and side-by-side rows."""
+    now = utc_now()
+    tz_name = settings.sheet_timezone
+
+    sources = list(
+        (
+            await session.execute(
+                select(DataSource).order_by(DataSource.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    primary_source = next((s for s in sources if s.status == "active"), sources[0] if sources else None)
+
+    latest_ingestion: Optional[IngestionRun] = None
+    latest_completed_ingestion: Optional[IngestionRun] = None
+    if primary_source is not None:
+        latest_ingestion = (
+            await session.execute(
+                select(IngestionRun)
+                .where(IngestionRun.source_id == primary_source.id)
+                .order_by(IngestionRun.started_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        latest_completed_ingestion = (
+            await session.execute(
+                select(IngestionRun)
+                .where(
+                    IngestionRun.source_id == primary_source.id,
+                    IngestionRun.status == "completed",
+                )
+                .order_by(IngestionRun.started_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    if latest_ingestion is None:
+        latest_ingestion = (
+            await session.execute(
+                select(IngestionRun).order_by(IngestionRun.started_at.desc()).limit(1)
+            )
+        ).scalar_one_or_none()
+    if latest_completed_ingestion is None:
+        latest_completed_ingestion = (
+            await session.execute(
+                select(IngestionRun)
+                .where(IngestionRun.status == "completed")
+                .order_by(IngestionRun.started_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none() or latest_ingestion
+
+    records = list(
+        (
+            await session.execute(
+                select(SourceCompanyRecord)
+                .where(SourceCompanyRecord.source_status != "inactive")
+                .order_by(SourceCompanyRecord.source_row_id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    src_ids = [r.id for r in records]
+    jobs = (
+        list(
+            (
+                await session.execute(
+                    select(IntelligenceJob)
+                    .where(IntelligenceJob.source_record_id.in_(src_ids))
+                    .order_by(IntelligenceJob.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if src_ids
+        else []
+    )
+    latest_job_by_src: dict[uuid.UUID, IntelligenceJob] = {}
+    for job in jobs:
+        latest_job_by_src.setdefault(job.source_record_id, job)
+
+    runs = (
+        list(
+            (
+                await session.execute(
+                    select(ResearchRun)
+                    .where(ResearchRun.source_company_record_id.in_(src_ids))
+                    .order_by(ResearchRun.started_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if src_ids
+        else []
+    )
+    latest_run_by_src: dict[uuid.UUID, ResearchRun] = {}
+    for run in runs:
+        latest_run_by_src.setdefault(run.source_company_record_id, run)
+
+    run_ids = [r.id for r in latest_run_by_src.values()]
+    verdicts = (
+        list(
+            (
+                await session.execute(
+                    select(Verdict).where(Verdict.research_run_id.in_(run_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if run_ids
+        else []
+    )
+    verdict_by_run: dict[uuid.UUID, Verdict] = {v.research_run_id: v for v in verdicts}
+    verdict_ids = [v.id for v in verdicts]
+    urls_by_verdict = await _evidence_urls_by_verdict(session, verdict_ids)
+
+    signal_rows = (
+        list(
+            (
+                await session.execute(
+                    select(SignalTask).where(
+                        SignalTask.research_run_id.in_(run_ids),
+                        SignalTask.signal_key == "browser_verification",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if run_ids
+        else []
+    )
+    browser_task_by_run: dict[uuid.UUID, SignalTask] = {
+        t.research_run_id: t for t in signal_rows
+    }
+
+    sync_rows = (
+        list(
+            (
+                await session.execute(
+                    select(SheetSyncLog)
+                    .where(SheetSyncLog.verdict_id.in_(verdict_ids))
+                    .order_by(SheetSyncLog.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if verdict_ids
+        else []
+    )
+    sync_status_by_verdict: dict[uuid.UUID, str] = {}
+    for s in sync_rows:
+        sync_status_by_verdict.setdefault(s.verdict_id, s.status)
+
+    # Progress and verdict breakdown across all active tracked rows
+    completed_rows = 0
+    pending_rows = 0
+    running_rows = 0
+    failed_rows = 0
+    fit_breakdown = {
+        "fit": 0,
+        "partial_fit": 0,
+        "not_fit": 0,
+        "needs_review": 0,
+        "insufficient_data": 0,
+        "pending": 0,
+    }
+
+    search_needle = search.strip().lower() if search and search.strip() else None
+    all_rows_payload: list[dict[str, Any]] = []
+
+    for idx, rec in enumerate(records, start=1):
+        job = latest_job_by_src.get(rec.id)
+        run = latest_run_by_src.get(rec.id)
+        verdict = verdict_by_run.get(run.id) if run is not None else None
+        browser_task = browser_task_by_run.get(run.id) if run is not None else None
+
+        if job is not None:
+            j_status = job.status
+            if j_status == "completed":
+                completed_rows += 1
+            elif j_status == "running":
+                running_rows += 1
+            elif j_status in {"failed", "cancelled"}:
+                failed_rows += 1
+            else:
+                pending_rows += 1
+            processing_status = "processing" if j_status == "running" else j_status
+        elif verdict is not None:
+            completed_rows += 1
+            processing_status = "completed"
+        else:
+            pending_rows += 1
+            processing_status = "pending"
+
+        if verdict is not None:
+            fit_breakdown[verdict.fit] = fit_breakdown.get(verdict.fit, 0) + 1
+        else:
+            fit_breakdown["pending"] += 1
+
+        if fit is not None and (verdict is None or verdict.fit != fit):
+            continue
+        if search_needle is not None:
+            haystack = f"{rec.source_row_id} {rec.source_company_name} {rec.source_website}".lower()
+            if search_needle not in haystack:
+                continue
+
+        job_verdict = job.verdict if job and isinstance(job.verdict, dict) else {}
+        matching_c, missing_c = _extract_assessment_lists(
+            verdict.criterion_assessments if verdict is not None else []
+        )
+        browser_verif = (
+            str(job_verdict.get("browser_verification"))
+            if job_verdict.get("browser_verification")
+            else (
+                derive_browser_verification_status(
+                    browser_task.status if browser_task else None,
+                    bool(run.browser_verified),
+                )
+                if run is not None
+                else "not_attempted"
+            )
+        )
+        evidence_status = (
+            str(job_verdict.get("evidence_status"))
+            if job_verdict.get("evidence_status")
+            else (
+                "insufficient"
+                if (verdict is not None and verdict.fit == "insufficient_data")
+                else ("complete" if (verdict is not None and run and run.browser_verified) else ("partial" if verdict is not None else "insufficient"))
+            )
+        )
+        evaluated_at_dt = verdict.created_at if verdict is not None else None
+        processed_at_dt = (job.completed_at if job and job.completed_at else None) or (
+            run.completed_at if run and run.completed_at else None
+        ) or evaluated_at_dt
+
+        all_rows_payload.append(
+            {
+                "row_order": idx,
+                "source_row_id": rec.source_row_id,
+                "company_name": rec.source_company_name,
+                "website": rec.source_website,
+                "description": rec.source_description or "",
+                "notes": rec.source_notes or "",
+                "source_status": rec.source_status,
+                "last_seen_at": format_sheet_timestamp(rec.last_seen_at, tz_name),
+                "fit": verdict.fit if verdict is not None else None,
+                "fit_score": verdict.fit_score if verdict is not None else None,
+                "confidence_score": float(verdict.confidence_score) if verdict is not None else None,
+                "reasoning": verdict.reasoning if verdict is not None else "",
+                "follow_up_question": verdict.follow_up_question if verdict is not None else "",
+                "evidence_urls": urls_by_verdict.get(verdict.id, []) if verdict is not None else [],
+                "key_signals": [str(x) for x in job_verdict.get("key_signals", [])],
+                "risks": [str(x) for x in job_verdict.get("risks", [])],
+                "is_ai_lab": (
+                    bool(job_verdict["is_ai_lab"])
+                    if "is_ai_lab" in job_verdict
+                    else (verdict.fit in {"fit", "partial_fit"} if verdict is not None else None)
+                ),
+                "profile_version": verdict.profile_version if verdict is not None else None,
+                "llm_model": verdict.llm_model if verdict is not None else "",
+                "evaluated_at": format_sheet_timestamp(evaluated_at_dt, tz_name),
+                "matching_criteria": matching_c,
+                "missing_criteria": missing_c,
+                "evidence_status": evidence_status if verdict is not None else "insufficient",
+                "browser_verification": browser_verif,
+                "processing_status": processing_status,
+                "last_processed_at": format_sheet_timestamp(processed_at_dt, tz_name),
+                "last_error": (job.last_error or "") if job is not None else "",
+                "sheet_sync_status": (
+                    sync_status_by_verdict.get(verdict.id, "pending")
+                    if verdict is not None
+                    else "pending"
+                ),
+            }
+        )
+
+    # Batch & ETA estimation (minutes)
+    batches = list(
+        (
+            await session.execute(
+                select(PipelineBatch).order_by(PipelineBatch.created_at.desc()).limit(5)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    latest_batch = batches[0] if batches else None
+    remaining_rows = pending_rows + running_rows
+    total_companies = len(records)
+
+    avg_seconds_per_row: Optional[float] = None
+    eta_source = "complete"
+    if remaining_rows == 0:
+        avg_seconds_per_row = 0.0
+        eta_seconds = 0.0
+        eta_minutes = 0.0
+    else:
+        if latest_batch and latest_batch.status == "running" and latest_batch.completed_companies >= 2 and latest_batch.started_at:
+            started_utc = (
+                latest_batch.started_at
+                if latest_batch.started_at.tzinfo is not None
+                else latest_batch.started_at.replace(tzinfo=timezone.utc)
+            )
+            elapsed = max(1.0, (now - started_utc).total_seconds())
+            avg_seconds_per_row = elapsed / latest_batch.completed_companies
+            eta_source = "live_batch_rate"
+        else:
+            finished_batch = next(
+                (b for b in batches if b.completed_companies >= 1 and b.duration_seconds),
+                None,
+            )
+            if finished_batch is not None and finished_batch.duration_seconds:
+                avg_seconds_per_row = max(
+                    1.0,
+                    float(finished_batch.duration_seconds) / max(1, finished_batch.completed_companies),
+                )
+                eta_source = "last_batch_rate"
+            else:
+                recent_runs = (
+                    await session.execute(
+                        select(ResearchRun.started_at, ResearchRun.completed_at)
+                        .where(ResearchRun.completed_at.is_not(None))
+                        .order_by(ResearchRun.completed_at.desc())
+                        .limit(50)
+                    )
+                ).all()
+                durations = [
+                    max(1.0, (comp - st).total_seconds())
+                    for st, comp in recent_runs
+                    if st is not None and comp is not None
+                ]
+                if durations:
+                    per_company_avg = sum(durations) / len(durations)
+                    effective_parallel = max(1, min(remaining_rows, settings.intelligence_llm_max_concurrency))
+                    avg_seconds_per_row = per_company_avg / effective_parallel
+                    eta_source = "historical_run_estimate"
+                else:
+                    avg_seconds_per_row = 12.0
+                    eta_source = "initial_baseline"
+
+        eta_seconds = round(remaining_rows * avg_seconds_per_row, 1)
+        eta_minutes = round(eta_seconds / 60.0, 1)
+
+    throughput_rows_per_min = (
+        round(60.0 / avg_seconds_per_row, 1)
+        if avg_seconds_per_row and avg_seconds_per_row > 0
+        else None
+    )
+
+    spreadsheet_id = (
+        primary_source.spreadsheet_id
+        if primary_source is not None
+        else (settings.google_sheet_id or "")
+    )
+    sheet_url = (
+        f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+        if spreadsheet_id
+        else None
+    )
+    percent_complete = (
+        round((completed_rows / total_companies) * 100.0, 1)
+        if total_companies > 0
+        else 0.0
+    )
+
+    paged_items = all_rows_payload[offset : offset + limit]
+    return {
+        "generated_at": format_sheet_timestamp(now, tz_name),
+        "sheet": {
+            "source_id": str(primary_source.id) if primary_source else None,
+            "name": primary_source.name if primary_source else "Google Sheet Input",
+            "spreadsheet_id": spreadsheet_id,
+            "sheet_url": sheet_url,
+            "worksheet_name": (
+                primary_source.worksheet_name
+                if primary_source
+                else settings.google_sheets_worksheet
+            ),
+            "results_worksheet": settings.intelligence_writeback_worksheet,
+            "evidence_worksheet": settings.intelligence_evidence_worksheet,
+            "runs_worksheet": settings.intelligence_runs_worksheet,
+            "range": (
+                str((primary_source.range_config or {}).get("range") or settings.google_sheets_range)
+                if primary_source
+                else settings.google_sheets_range
+            ),
+            "status": primary_source.status if primary_source else "unregistered",
+            "last_sync_run_id": str(latest_ingestion.id) if latest_ingestion else None,
+            "last_sync_status": latest_ingestion.status if latest_ingestion else None,
+            "last_sync_trigger": latest_ingestion.trigger_type if latest_ingestion else None,
+            "last_synced_at": format_sheet_timestamp(
+                (latest_ingestion.completed_at or latest_ingestion.started_at)
+                if latest_ingestion
+                else None,
+                tz_name,
+            ),
+        },
+        "ingestion_stats": {
+            "live_total": total_companies,
+            "rows_received": (
+                latest_completed_ingestion.rows_received
+                if latest_completed_ingestion
+                else total_companies
+            ),
+            "rows_new": latest_completed_ingestion.rows_new if latest_completed_ingestion else 0,
+            "rows_modified": (
+                latest_completed_ingestion.rows_modified if latest_completed_ingestion else 0
+            ),
+            "rows_unchanged": (
+                latest_completed_ingestion.rows_unchanged
+                if latest_completed_ingestion
+                else total_companies
+            ),
+            "rows_missing": (
+                latest_completed_ingestion.rows_missing if latest_completed_ingestion else 0
+            ),
+            "rows_invalid": (
+                latest_completed_ingestion.rows_invalid if latest_completed_ingestion else 0
+            ),
+        },
+        "progress": {
+            "total_companies": total_companies,
+            "completed_rows": completed_rows,
+            "pending_rows": pending_rows,
+            "running_rows": running_rows,
+            "failed_rows": failed_rows,
+            "remaining_rows": remaining_rows,
+            "percent_complete": percent_complete,
+            "avg_seconds_per_row": round(avg_seconds_per_row, 2) if avg_seconds_per_row is not None else None,
+            "throughput_rows_per_min": throughput_rows_per_min,
+            "eta_seconds": eta_seconds,
+            "eta_minutes": eta_minutes,
+            "eta_source": eta_source,
+        },
+        "fit_breakdown": fit_breakdown,
+        "latest_batch": (
+            {
+                "batch_number": latest_batch.batch_number,
+                "trigger_type": latest_batch.trigger_type,
+                "status": latest_batch.status,
+                "total_companies": latest_batch.total_companies,
+                "completed_companies": latest_batch.completed_companies,
+                "failed_companies": latest_batch.failed_companies,
+                "needs_review": latest_batch.needs_review,
+                "duration_seconds": float(latest_batch.duration_seconds) if latest_batch.duration_seconds is not None else None,
+                "started_at": format_sheet_timestamp(latest_batch.started_at, tz_name),
+                "completed_at": format_sheet_timestamp(latest_batch.completed_at, tz_name),
+            }
+            if latest_batch
+            else None
+        ),
+        "count": len(all_rows_payload),
+        "items": paged_items,
     }

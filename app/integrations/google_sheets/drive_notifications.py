@@ -142,3 +142,32 @@ class DriveNotificationManager:
                 )
             renewed += 1
         return renewed
+
+    async def register_missing_channels(self, session: AsyncSession) -> int:
+        """Create the first Drive watch channel for each active source that lacks one."""
+        active_source_ids = select(SourceChannel.source_id).where(
+            SourceChannel.status == "active"
+        )
+        result = await session.execute(
+            select(DataSource)
+            .where(
+                DataSource.status == "active",
+                ~DataSource.id.in_(active_source_ids),
+            )
+            .order_by(DataSource.created_at)
+            .with_for_update(skip_locked=True)
+        )
+
+        registered = 0
+        for source in result.scalars().all():
+            try:
+                # Isolate each external registration so one bad source does not block others.
+                async with session.begin_nested():
+                    await self.register_channel(session, source)
+                registered += 1
+            except Exception as exc:
+                logger.exception(
+                    "Failed registering missing Google Drive notification channel",
+                    extra={"source_id": str(source.id), "error": str(exc)},
+                )
+        return registered

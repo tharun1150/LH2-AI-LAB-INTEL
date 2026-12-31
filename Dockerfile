@@ -1,3 +1,11 @@
+FROM node:22-alpine AS frontend-builder
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm install
+COPY frontend/ ./
+RUN npm run build
+
 # Keep this version identical to `playwright==...` in requirements.txt.
 FROM mcr.microsoft.com/playwright/python:v1.66.1-noble
 
@@ -15,12 +23,13 @@ RUN if ! id -u pwuser >/dev/null 2>&1; then \
     && chown pwuser:pwuser /app
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+RUN pip install --no-compile -r requirements.txt
 
 COPY --chown=pwuser:pwuser app ./app
 COPY --chown=pwuser:pwuser scheduler ./scheduler
 COPY --chown=pwuser:pwuser alembic ./alembic
 COPY --chown=pwuser:pwuser alembic.ini company_requirements.txt ./
+COPY --from=frontend-builder --chown=pwuser:pwuser /frontend/dist ./frontend/dist
 
 USER pwuser
 

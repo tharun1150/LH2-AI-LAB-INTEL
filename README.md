@@ -72,8 +72,9 @@ Three tracked `signal_tasks` run per company `ResearchRun`:
 ## Deployment Processes & On-Demand API
 All processes share this single codebase and connect to Neon Postgres:
 - **API Web Service (Render):** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`
-  - `GET /`: interactive web UI (browsers) or JSON service index (API clients)
+  - `GET /`: React dashboard UI (browsers) or JSON service index (API clients)
   - `GET /health`, `GET /health/ready`, `GET /metrics`: liveness, DB readiness, and metrics
+  - `GET /api/v1/dashboard/live`: live Google Sheet link, New/Changed/Unchanged stats, ETA in minutes, and side-by-side Sheet + verdict rows
   - `GET /api/v1/companies`, `GET /api/v1/companies/{source_row_id}`, `GET /api/v1/verdicts`: query persisted verdicts, reasoning, follow-up questions, signal tasks, and evidence on demand
   - `POST /api/v1/pipeline/run` (`X-Admin-API-Key`): trigger end-to-end ingestion, outbox dispatch, research, Gemini judgment, and `Results` tab write-back (`Company ID`, `Company`, `Website`, `Fit Verdict`, `Fit Score`, `Confidence`, `Reasoning`, `Follow-up Question`, `Evidence URLs`, `Key Signals`, `Risks`, `Is AI Lab`, `Profile Version`, `Model`, `Evaluated At`) on demand
 - **Scheduled Pipeline (GitHub Actions `.github/workflows/pipeline.yml`, every 30 min):**
@@ -87,9 +88,10 @@ All processes share this single codebase and connect to Neon Postgres:
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env  # fill in DATABASE_URL and Google/Gemini vars (never commit .env)
 
+npm --prefix frontend install && npm --prefix frontend run build
 alembic upgrade head
 uvicorn app.main:app --reload
 ```
@@ -97,6 +99,8 @@ uvicorn app.main:app --reload
 ## Tests
 
 ```bash
+pip install -r requirements-dev.txt
+
 # Unit + API tests (no DB required)
 pytest -v
 
@@ -108,9 +112,9 @@ CI (`.github/workflows/ci.yml`) runs the full suite against PostgreSQL 16 on eve
 
 ## Docker & Docker Compose
 
-`Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble` (matching `playwright==1.66.1` in `requirements.txt`), runs as non-root `pwuser`, and exposes a `/health` `HEALTHCHECK`. Always update the Playwright base image tag and `requirements.txt` together.
+`Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble` (matching `playwright==1.66.1` in `requirements.txt`), installs runtime dependencies only, runs as non-root `pwuser`, and exposes a `/health` `HEALTHCHECK`. Test packages live in `requirements-dev.txt`, keeping them out of the deployed image. Keep the Playwright base image tag and Python package version in sync.
 
-Run the complete multi-service stack (`migrate` -> `api`, `scheduler`, `reconciliation-worker`, `outbox-worker`, `intelligence-worker`) against your configured `.env` database (Neon) or an optional local Postgres container:
+The Compose stack has a one-shot `migrate` service that must finish before `api`, `scheduler`, `reconciliation-worker`, `outbox-worker`, and `intelligence-worker` start. PostgreSQL-backed jobs use leases and `SKIP LOCKED`, so Redis or a separate broker is not required. The default stack uses `DATABASE_URL` from `.env`; the local database and local Ollama are opt-in profiles:
 
 ```bash
 # 1. Start the full daemon stack (uses DATABASE_URL from .env, plus host Ollama if enabled)
@@ -123,9 +127,15 @@ curl http://localhost:8000/health/ready
 # 3. Or run a single end-to-end batch pass (matches .github/workflows/pipeline.yml)
 docker compose --profile once run --rm pipeline-once
 
-# 4. Or run completely self-contained with local Docker Postgres
+# 4. Or run with local Docker Postgres (overrides DATABASE_URL from .env)
 DOCKER_DATABASE_URL=postgresql://lh2:lh2@postgres:5432/lh2_intel docker compose --profile local-db up -d --build
+
+# 5. Or add containerized Ollama, enable it for the app, then load its default model
+LOCAL_LLM_ENABLED=true DOCKER_LOCAL_LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile local-llm up -d --build
+docker compose exec ollama ollama pull qwen2.5:3b
 ```
+
+The Ollama model is stored in the `ollama_data` volume. The profile uses the configured `LOCAL_LLM_MODEL` (default `qwen2.5:3b`); pull that model once after first startup. Worker concurrency and database pool sizes are set per service in Compose, so tune them with the database connection limit and Playwright memory use in mind.
 
 ## Throughput Optimizations (Free-Tier Stack)
 Implemented inside the existing FastAPI + Neon PostgreSQL (`SKIP LOCKED`) stack with **no paid Redis/Celery/Kafka dependency**:
@@ -142,7 +152,7 @@ Implemented inside the existing FastAPI + Neon PostgreSQL (`SKIP LOCKED`) stack 
 |---|---|---|---|
 | **API & Workers** | FastAPI + Python 3.12 | Async I/O, Pydantic schema validation, clean OpenAPI `/docs` out of the box | Split long-running Playwright workers from the 512 MB Render Free web dyno into an always-on worker queue when moving off free tier |
 | **Database & Migrations** | Neon PostgreSQL + SQLAlchemy 2 + Alembic | Free-tier Postgres with transactional outbox, row-level locks (`SKIP LOCKED`), lease fencing, and strict audit history | Add partition/archiving policy for `staged_company_records` and `evidence_records` at high volume (10k+ companies) |
-| **Browser Automation** | Playwright (headless Chromium) | Real DOM rendering on JS-heavy company sites with clean failure reporting (never faked with `httpx`) | Add a bounded worker semaphore pool to run multiple companies concurrently while isolating Chromium memory |
-| **HTTP & News Signals** | HTTPX + BeautifulSoup + Google News RSS | Fast, zero-cost retrieval of official subpages plus independent third-party coverage with press-wire origin deduplication | Add full article fetching with Playwright fallback on JS newsrooms and configurable multi-query news search |
-| **LLM Judge** | Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`) + optional Groq / Cerebras / OpenRouter fallbacks | Free-tier API credits, JSON response mode, fast analytical reasoning backed by strict `EV-ID` citation checks and quota-aware routing | Add semantic embeddings for cross-company evidence deduplication |
+| **Browser Automation** | Playwright (headless Chromium) | One shared Chromium process, bounded page concurrency, and clean failure reporting | Track worker memory and adjust `INTELLIGENCE_BROWSER_MAX_PAGES` to the host limit |
+| **HTTP & News Signals** | HTTPX + BeautifulSoup + Google News RSS | Bounded official-site and article retrieval with origin deduplication | Add provider-level collection latency and failure dashboards |
+| **LLM Judge** | Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`) + optional Groq / Cerebras / OpenRouter fallbacks | Structured JSON judging backed by strict `EV-ID` citation checks and quota-aware routing | Persist provider quota counters before horizontally scaling intelligence workers, since current quota state is per process |
 | **Scheduling & CI** | GitHub Actions (`ci.yml`, `pipeline.yml`) + Render | Automated `pytest` + Postgres verification on every push, unattended cron pipeline runs, and real live URL hosting | Increase trigger frequency beyond 30 min via event-driven Cloud Run / webhook worker execution so new Sheet rows finish in under 1 minute |

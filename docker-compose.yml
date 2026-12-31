@@ -1,13 +1,12 @@
 x-app-env: &app-env
   DATABASE_URL: ${DOCKER_DATABASE_URL:-${DATABASE_URL:-postgresql://lh2:lh2@postgres:5432/lh2_intel}}
   LOCAL_LLM_BASE_URL: ${DOCKER_LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+  LOCAL_LLM_ENABLED: "${LOCAL_LLM_ENABLED:-false}"
   PYTHONUNBUFFERED: "1"
 
 x-app-base: &app-base
-  build:
-    context: .
-    dockerfile: Dockerfile
   image: lh2-ai-lab-intel:local
+  pull_policy: never
   init: true
   restart: unless-stopped
   env_file:
@@ -38,7 +37,8 @@ services:
       retries: 10
 
   # Optional containerized Ollama for Linux hosts without host Ollama:
-  #   DOCKER_LOCAL_LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile local-llm up -d
+  #   LOCAL_LLM_ENABLED=true DOCKER_LOCAL_LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile local-llm up -d
+  #   docker compose exec ollama ollama pull qwen2.5:3b
   ollama:
     profiles: ["local-llm"]
     image: ollama/ollama:latest
@@ -49,8 +49,13 @@ services:
       - ollama_data:/root/.ollama
 
   # One-shot Alembic migration runner gating the API and all background workers.
+  # Owns the single shared `build:` definition so Compose builds `lh2-ai-lab-intel:local` once.
   migrate:
     <<: *app-base
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
     restart: "no"
     environment:
       <<: *app-env
@@ -58,12 +63,16 @@ services:
       - sh
       - -c
       - |
-        for i in 1 2 3 4 5 6; do
-          alembic upgrade head && exit 0
-          echo "Database not ready for migration (attempt $$i/6); retrying in 2s..."
+        attempt=1
+        until alembic upgrade head; do
+          if [ "$$attempt" -ge 30 ]; then
+            echo "Migration failed after 30 attempts. Check database connectivity and migration logs."
+            exit 1
+          fi
+          echo "Database not ready for migration (attempt $$attempt/30); retrying in 2s..."
+          attempt=$$((attempt + 1))
           sleep 2
         done
-        exit 1
     healthcheck:
       disable: true
 

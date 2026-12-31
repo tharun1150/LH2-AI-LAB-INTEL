@@ -48,17 +48,21 @@ class SafetyScanWorker:
                     )
                     enqueued += 1
 
-        # Optional maintenance: renew expiring Drive watch channels if webhook URL is configured.
+        # Bootstrap missing Drive watch channels and renew expiring ones when configured.
         if self._channel_manager is not None or self._settings.google_drive_webhook_url:
             manager = self._channel_manager or DriveNotificationManager(settings=self._settings)
             try:
                 async with self._session_factory() as session:
                     async with session.begin():
+                        registered = await manager.register_missing_channels(session)
                         renewed = await manager.renew_expiring_channels(session)
-                        if renewed:
-                            logger.info("Renewed expiring Drive channels", extra={"count": renewed})
+                        if registered or renewed:
+                            logger.info(
+                                "Reconciled Google Drive notification channels",
+                                extra={"registered": registered, "renewed": renewed},
+                            )
             except Exception as exc:
-                logger.warning("Channel renewal failed", extra={"error": str(exc)})
+                logger.warning("Drive channel reconciliation failed", extra={"error": str(exc)})
 
         # Clean up expired staging rows according to retention policy.
         async with self._session_factory() as session:

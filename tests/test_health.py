@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings, get_settings
@@ -37,12 +39,17 @@ def test_root_serves_json_and_html() -> None:
     json_resp = client.get("/", headers={"Accept": "application/json"})
     assert json_resp.status_code == 200
     assert json_resp.json()["endpoints"]["verdicts"] == "/api/v1/verdicts"
+    assert json_resp.json()["endpoints"]["dashboard_live"] == "/api/v1/dashboard/live"
     assert json_resp.json()["endpoints"]["run_pipeline"] == "/api/v1/pipeline/run"
 
     html_resp = client.get("/", headers={"Accept": "text/html"})
     assert html_resp.status_code == 200
     assert "text/html" in html_resp.headers["content-type"]
     assert "LH2 AI Lab Intel" in html_resp.text
+
+    asset_match = re.search(r'src="(/assets/[^"]+\.js)"', html_resp.text)
+    assert asset_match is not None
+    assert client.get(asset_match.group(1)).status_code == 200
 
 
 def test_intelligence_query_returns_503_without_database_url(monkeypatch) -> None:
@@ -52,3 +59,5 @@ def test_intelligence_query_returns_503_without_database_url(monkeypatch) -> Non
     )
     response = client.get("/api/v1/verdicts")
     assert response.status_code == 503
+    live_resp = client.get("/api/v1/dashboard/live")
+    assert live_resp.status_code == 503

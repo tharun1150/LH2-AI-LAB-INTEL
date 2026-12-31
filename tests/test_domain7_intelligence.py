@@ -571,6 +571,7 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
 
     # Query endpoints return the persisted company, separated signals, evidence, and verdict.
     app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
+    app.dependency_overrides[get_runtime_settings] = lambda: settings
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
@@ -592,6 +593,21 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory) -> N
             assert verdicts_res.status_code == 200
             assert verdicts_res.json()["count"] == 1
             assert verdicts_res.json()["items"][0]["follow_up_question"] == "Key enterprise SLA tiers?"
+
+            live_res = await api.get("/api/v1/dashboard/live")
+            assert live_res.status_code == 200
+            live = live_res.json()
+            assert live["sheet"]["sheet_url"].startswith("https://docs.google.com/spreadsheets/d/")
+            assert live["ingestion_stats"]["live_total"] == 1
+            assert live["ingestion_stats"]["rows_new"] == 1
+            assert live["progress"]["completed_rows"] == 1
+            assert live["progress"]["remaining_rows"] == 0
+            assert live["progress"]["eta_minutes"] == 0.0
+            assert live["fit_breakdown"]["fit"] == 1
+            assert live["count"] == 1
+            assert live["items"][0]["source_row_id"] == "LH2-001"
+            assert live["items"][0]["sheet_sync_status"] == "synced"
+            assert live["items"][0]["browser_verification"] == "verified"
 
             missing_res = await api.get("/api/v1/companies/LH2-999")
             assert missing_res.status_code == 404
