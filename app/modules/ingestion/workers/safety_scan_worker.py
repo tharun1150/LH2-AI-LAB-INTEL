@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
+from app.core.worker_health import wait_for_worker_stop, write_worker_heartbeat
 from app.database.session import dispose_engine, get_session_factory
 from app.integrations.google_sheets.drive_notifications import DriveNotificationManager
 from app.modules.ingestion.repositories.run_repository import RunRepository
@@ -78,6 +79,7 @@ class SafetyScanWorker:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
+            write_worker_heartbeat()
             sleep_seconds = float(self._settings.ingestion_safety_scan_interval_seconds)
             try:
                 await self.enqueue_all_active_sources()
@@ -88,7 +90,7 @@ class SafetyScanWorker:
                 )
                 sleep_seconds = min(30.0, sleep_seconds)
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=sleep_seconds)
+                await wait_for_worker_stop(stop_event, sleep_seconds)
             except asyncio.TimeoutError:
                 continue
 

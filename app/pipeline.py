@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
+from app.core.worker_health import wait_for_worker_stop, write_worker_heartbeat
 from app.core.target_profile import (
     ensure_target_profile_persisted,
     get_target_profile,
@@ -2810,6 +2811,7 @@ async def _main(once: bool, max_jobs: Optional[int], max_seconds: float) -> None
         loop.add_signal_handler(sig, stop_event.set)
     try:
         while not stop_event.is_set():
+            write_worker_heartbeat()
             outcomes = []
             try:
                 await worker.retry_failed_sheet_syncs()
@@ -2821,7 +2823,7 @@ async def _main(once: bool, max_jobs: Optional[int], max_seconds: float) -> None
                 )
             if not outcomes:
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                    await wait_for_worker_stop(stop_event, 5.0)
                 except asyncio.TimeoutError:
                     continue
     finally:

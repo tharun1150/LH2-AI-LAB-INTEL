@@ -15,6 +15,17 @@ x-app-base: &app-base
   extra_hosts:
     - "host.docker.internal:host-gateway"
 
+x-worker-healthcheck: &worker-healthcheck
+  test:
+    - CMD
+    - python
+    - -c
+    - "import os,time,sys; p=os.environ.get('WORKER_HEARTBEAT_FILE'); age=float(os.environ.get('WORKER_HEARTBEAT_MAX_AGE_SECONDS','900')); sys.exit(0 if p and os.path.exists(p) and time.time()-os.path.getmtime(p) < age else 1)"
+  interval: 30s
+  timeout: 5s
+  retries: 3
+  start_period: 60s
+
 services:
   # Optional local Postgres for completely offline/self-contained runs:
   #   DOCKER_DATABASE_URL=postgresql://lh2:lh2@postgres:5432/lh2_intel docker compose --profile local-db up -d --build
@@ -91,6 +102,12 @@ services:
       DB_POOL_SIZE: "${API_DB_POOL_SIZE:-3}"
       DB_MAX_OVERFLOW: "${API_DB_MAX_OVERFLOW:-5}"
     command: ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT','8000') + '/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   # Periodic safety scan (30m default), 24h Drive channel renewal, and staging row cleanup daemon.
   scheduler:
@@ -103,9 +120,11 @@ services:
       <<: *app-env
       DB_POOL_SIZE: "1"
       DB_MAX_OVERFLOW: "2"
+      WORKER_HEARTBEAT_FILE: /tmp/lh2-scheduler.heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: "120"
     command: ["python", "-m", "scheduler.periodic_scheduler"]
     healthcheck:
-      disable: true
+      <<: *worker-healthcheck
 
   # Polls reconciliation_requests with SKIP LOCKED + lease fencing; syncs Google Sheets snapshots to Postgres.
   reconciliation-worker:
@@ -118,9 +137,11 @@ services:
       <<: *app-env
       DB_POOL_SIZE: "2"
       DB_MAX_OVERFLOW: "3"
+      WORKER_HEARTBEAT_FILE: /tmp/lh2-reconciliation.heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: "900"
     command: ["python", "-m", "app.modules.ingestion.workers.reconciliation_worker"]
     healthcheck:
-      disable: true
+      <<: *worker-healthcheck
 
   # Dispatches transactional outbox_events into durable, idempotent intelligence_jobs.
   outbox-worker:
@@ -133,9 +154,11 @@ services:
       <<: *app-env
       DB_POOL_SIZE: "2"
       DB_MAX_OVERFLOW: "3"
+      WORKER_HEARTBEAT_FILE: /tmp/lh2-outbox.heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: "600"
     command: ["python", "-m", "app.modules.ingestion.workers.outbox_worker"]
     healthcheck:
-      disable: true
+      <<: *worker-healthcheck
 
   # Runs S1 HTTPX + S2 RSS + S3 Playwright Chromium verification, quota-aware LLM judging, and 3-tab Sheets sync.
   intelligence-worker:
@@ -150,9 +173,11 @@ services:
       DB_POOL_SIZE: "3"
       DB_MAX_OVERFLOW: "5"
       INTELLIGENCE_BROWSER_MAX_PAGES: "${INTELLIGENCE_BROWSER_MAX_PAGES:-3}"
+      WORKER_HEARTBEAT_FILE: /tmp/lh2-intelligence.heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: "1800"
     command: ["python", "-m", "app.pipeline"]
     healthcheck:
-      disable: true
+      <<: *worker-healthcheck
 
   # Manual one-shot single-pass runner matching .github/workflows/pipeline.yml:
   #   docker compose --profile once run --rm pipeline-once

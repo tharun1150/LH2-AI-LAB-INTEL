@@ -1,8 +1,6 @@
 import asyncio
 import time
-import uuid
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from sqlalchemy import select
@@ -20,11 +18,8 @@ from app.integrations.google_sheets.snapshot_reader import (
 from app.integrations.google_sheets.writer import format_sheet_timestamp
 from app.models.source_company_record import SourceCompanyRecord
 from app.models.spreadsheet_source import DataSource, SourceCheckpoint
-from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
 from app.modules.ingestion.services.validation_service import validate_and_prepare_rows
-from app.modules.ingestion.workers.outbox_worker import OutboxWorker
-from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
 
 logger = get_logger(__name__)
 
@@ -384,164 +379,4 @@ class SheetProbeService:
             return payload
 
 
-@dataclass
-class _RunnerState:
-    running: bool = False
-    task_id: Optional[str] = None
-    stage: str = "idle"
-    started_at: Optional[datetime] = None
-    finished_at: Optional[datetime] = None
-    last_outcome: Optional[dict[str, Any]] = None
-    last_error: Optional[str] = None
-    task: Optional[asyncio.Task[None]] = field(default=None, repr=False)
-
-
-class BackgroundPipelineController:
-    """Single-flight background pipeline launcher with graceful FastAPI shutdown."""
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._state = _RunnerState()
-
-    def get_status(self, *, tz_name: str = "Asia/Kolkata") -> dict[str, Any]:
-        return {
-            "running": self._state.running,
-            "task_id": self._state.task_id,
-            "stage": self._state.stage,
-            "started_at": format_sheet_timestamp(self._state.started_at, tz_name),
-            "finished_at": format_sheet_timestamp(self._state.finished_at, tz_name),
-            "last_outcome": self._state.last_outcome,
-            "last_error": self._state.last_error,
-        }
-
-    async def start(
-        self,
-        *,
-        session_factory: async_sessionmaker[AsyncSession],
-        settings: Settings,
-        probe_service: Optional[SheetProbeService] = None,
-        max_jobs: int = 200,
-        max_seconds: float = 1800.0,
-    ) -> dict[str, Any]:
-        async with self._lock:
-            if self._state.running and self._state.task is not None and not self._state.task.done():
-                return {
-                    "status": "already_running",
-                    "active_run": self.get_status(tz_name=settings.sheet_timezone),
-                }
-
-            task_id = f"run-{uuid.uuid4().hex[:10]}"
-            self._state.running = True
-            self._state.task_id = task_id
-            self._state.stage = "starting"
-            self._state.started_at = utc_now()
-            self._state.finished_at = None
-            self._state.last_error = None
-            self._state.last_outcome = None
-            self._state.task = asyncio.create_task(
-                self._execute(
-                    session_factory=session_factory,
-                    settings=settings,
-                    probe_service=probe_service,
-                    max_jobs=max_jobs,
-                    max_seconds=max_seconds,
-                )
-            )
-            return {
-                "status": "started",
-                "active_run": self.get_status(tz_name=settings.sheet_timezone),
-            }
-
-    async def _execute(
-        self,
-        *,
-        session_factory: async_sessionmaker[AsyncSession],
-        settings: Settings,
-        probe_service: Optional[SheetProbeService],
-        max_jobs: int,
-        max_seconds: float,
-    ) -> None:
-        from app.pipeline import IntelligenceWorker, has_any_llm_key
-
-        try:
-            self._state.stage = "reconciling"
-            run_repo = RunRepository()
-            sources = await ensure_active_sources(session_factory, settings)
-            sources_enqueued = 0
-            if sources:
-                async with session_factory() as session:
-                    async with session.begin():
-                        for src in sources:
-                            await run_repo.enqueue_request(
-                                session,
-                                source_id=src.id,
-                                trigger_type="manual",
-                                debounce_seconds=0,
-                                max_debounce_seconds=settings.ingestion_max_debounce_seconds,
-                                priority=20,
-                            )
-                            sources_enqueued += 1
-
-            reconciler = ReconciliationWorker(session_factory, settings=settings)
-            reconcile_outcomes = await reconciler.drain(
-                max_items=50,
-                max_seconds=min(90.0, max_seconds),
-            )
-            if probe_service is not None:
-                probe_service.invalidate()
-
-            self._state.stage = "dispatching_outbox"
-            outbox_worker = OutboxWorker(session_factory, settings=settings)
-            outbox_dispatched = await outbox_worker.drain(max_batches=50)
-
-            sheet_retries_synced = 0
-            processed_jobs = 0
-            skipped_reason: Optional[str] = None
-
-            if not has_any_llm_key(settings):
-                skipped_reason = (
-                    "No LLM provider configured (Gemini / Groq / Cerebras / OpenRouter / Fallback / Ollama)."
-                )
-            else:
-                self._state.stage = "researching"
-                intel_worker = IntelligenceWorker(session_factory, settings=settings)
-                sheet_retries_synced = await intel_worker.retry_failed_sheet_syncs()
-                outcomes = await intel_worker.run_batch(
-                    max_jobs=max_jobs,
-                    max_seconds=max_seconds,
-                )
-                processed_jobs = len(outcomes)
-
-            self._state.last_outcome = {
-                "sources_enqueued": sources_enqueued,
-                "reconciled_runs": len(reconcile_outcomes),
-                "outbox_dispatched": outbox_dispatched,
-                "sheet_retries_synced": sheet_retries_synced,
-                "processed_jobs": processed_jobs,
-                "research_skipped_reason": skipped_reason,
-            }
-        except asyncio.CancelledError:
-            self._state.last_error = "Cancelled during server shutdown"
-            raise
-        except Exception as exc:
-            logger.exception("Background pipeline run failed", extra={"error": str(exc)})
-            self._state.last_error = str(exc)
-        finally:
-            if probe_service is not None:
-                probe_service.invalidate()
-            self._state.running = False
-            self._state.stage = "idle"
-            self._state.finished_at = utc_now()
-
-    async def shutdown(self) -> None:
-        task = self._state.task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-
 sheet_probe_service = SheetProbeService()
-pipeline_controller = BackgroundPipelineController()

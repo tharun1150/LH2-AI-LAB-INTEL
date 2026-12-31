@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
+from app.core.worker_health import wait_for_worker_stop, write_worker_heartbeat
 from app.database.session import dispose_engine, get_session_factory
 from app.integrations.google_sheets.snapshot_reader import SnapshotReader
 from app.modules.ingestion.repositories.run_repository import RunRepository
@@ -77,6 +78,7 @@ class ReconciliationWorker:
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         logger.info("Starting reconciliation worker", extra={"worker_id": self._worker_id})
         while not stop_event.is_set():
+            write_worker_heartbeat()
             try:
                 outcome = await self.run_once()
             except Exception as exc:
@@ -85,15 +87,15 @@ class ReconciliationWorker:
                     extra={"worker_id": self._worker_id, "error": str(exc)},
                 )
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                    await wait_for_worker_stop(stop_event, 5.0)
                 except asyncio.TimeoutError:
                     continue
                 continue
             if outcome is None:
                 try:
-                    await asyncio.wait_for(
-                        stop_event.wait(),
-                        timeout=self._settings.ingestion_worker_poll_interval_seconds,
+                    await wait_for_worker_stop(
+                        stop_event,
+                        self._settings.ingestion_worker_poll_interval_seconds,
                     )
                 except asyncio.TimeoutError:
                     continue

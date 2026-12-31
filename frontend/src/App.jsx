@@ -1,9 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ChangeBarChart from "./components/ChangeBarChart.jsx";
 import EtaPieChart from "./components/EtaPieChart.jsx";
+import Last30MinPieChart from "./components/Last30MinPieChart.jsx";
 import SheetSyncBanner from "./components/SheetSyncBanner.jsx";
 
 const ADMIN_KEY_STORAGE = "lh2_admin_api_key";
+
+const FIT_OPTIONS = [
+  { key: "", label: "All" },
+  { key: "fit", label: "fit" },
+  { key: "partial_fit", label: "partial_fit" },
+  { key: "not_fit", label: "not_fit" },
+  { key: "needs_review", label: "needs_review" },
+  { key: "insufficient_data", label: "insufficient_data" },
+  { key: "pending", label: "pending" }
+];
 
 function safeUrl(raw) {
   if (!raw) return null;
@@ -24,106 +35,164 @@ export default function App() {
       return "";
     }
   });
+  const [showKeyPrompt, setShowKeyPrompt] = useState(false);
   const [keyDraft, setKeyDraft] = useState(adminKey);
-  const [authRequired, setAuthRequired] = useState(!adminKey);
+
   const [live, setLive] = useState(null);
   const [sheetStatus, setSheetStatus] = useState(null);
   const [checkingSheet, setCheckingSheet] = useState(false);
   const [fitFilter, setFitFilter] = useState("");
   const [searchText, setSearchText] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [loading, setLoading] = useState(Boolean(adminKey));
+  const [tickCountdown, setTickCountdown] = useState(30);
+  const [tickHistory, setTickHistory] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [runningPipeline, setRunningPipeline] = useState(false);
   const [banner, setBanner] = useState({ text: "", error: false });
   const [selectedCompany, setSelectedCompany] = useState(null);
   const [companyDetail, setCompanyDetail] = useState(null);
   const adminKeyInputRef = useRef(null);
+  const pendingActionRef = useRef(false);
 
-  const authHeaders = useCallback(() => {
-    const trimmed = adminKey.trim();
-    return trimmed ? { "X-Admin-API-Key": trimmed } : {};
-  }, [adminKey]);
+  const fetchLive = useCallback(
+    async ({ recordTick = false } = {}) => {
+      const params = new URLSearchParams();
+      if (fitFilter) params.set("fit", fitFilter);
+      if (searchText.trim()) params.set("search", searchText.trim());
+      params.set("limit", "500");
 
-  const fetchLive = useCallback(async () => {
-    if (!adminKey.trim()) {
-      setAuthRequired(true);
-      setLoading(false);
-      return;
-    }
-    const params = new URLSearchParams();
-    if (fitFilter) params.set("fit", fitFilter);
-    if (searchText.trim()) params.set("search", searchText.trim());
-    params.set("limit", "1000");
-
-    try {
-      const res = await fetch(`/api/v1/dashboard/live?${params.toString()}`, {
-        headers: authHeaders()
-      });
-      if (res.status === 401 || res.status === 403) {
-        setAuthRequired(true);
-        setBanner({
-          text: "Invalid or expired X-Admin-API-Key. Re-enter your admin key to unlock the live dashboard.",
-          error: true
-        });
-        return;
-      }
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.detail || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      setAuthRequired(false);
-      setLive(data);
-      setBanner((prev) => (prev.error ? { text: "", error: false } : prev));
-    } catch (err) {
-      setBanner({ text: `Unable to load live dashboard: ${err.message}`, error: true });
-    } finally {
-      setLoading(false);
-    }
-  }, [adminKey, authHeaders, fitFilter, searchText]);
-
-  const fetchSheetStatus = useCallback(
-    async (force = false) => {
-      if (!adminKey.trim()) return;
-      setCheckingSheet(true);
       try {
-        const qs = force ? "?force=true" : "";
-        const res = await fetch(`/api/v1/dashboard/sheet-status${qs}`, {
-          headers: authHeaders()
-        });
-        if (!res.ok) return;
+        const res = await fetch(`/api/v1/dashboard/live?${params.toString()}`);
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody.detail || `HTTP ${res.status}`);
+        }
         const data = await res.json();
-        setSheetStatus(data);
-      } catch {
-        // Non-fatal probe error handled cleanly without hiding dashboard data
+        setLive(data);
+        setBanner((prev) => (prev.error ? { text: "", error: false } : prev));
+
+        if (recordTick && data.window_30s) {
+          const w = data.window_30s;
+          if (w.done > 0 || w.new > 0 || w.changed > 0 || w.unchanged > 0) {
+            const stamp = new Date().toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit"
+            });
+            setTickHistory((prev) => [
+              {
+                id: `${Date.now()}-${Math.random()}`,
+                time: stamp,
+                done: w.done,
+                newCount: w.new,
+                unchanged: w.unchanged
+              },
+              ...prev.slice(0, 4)
+            ]);
+          }
+        }
+      } catch (err) {
+        setBanner({ text: `Unable to load live dashboard: ${err.message}`, error: true });
       } finally {
-        setCheckingSheet(false);
+        setLoading(false);
       }
     },
-    [adminKey, authHeaders]
+    [fitFilter, searchText]
+  );
+
+  const fetchSheetStatus = useCallback(async (force = false) => {
+    setCheckingSheet(true);
+    try {
+      const qs = force ? "?force=true" : "";
+      const res = await fetch(`/api/v1/dashboard/sheet-status${qs}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setSheetStatus(data);
+    } catch {
+      // Non-fatal probe error handled cleanly without hiding dashboard data
+    } finally {
+      setCheckingSheet(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchLive({ recordTick: true });
+    fetchSheetStatus(false);
+  }, [fetchLive, fetchSheetStatus]);
+
+  // 30-second countdown tick + faster 5s background refresh while queue is actively running
+  const isQueueActive = Boolean(
+    live?.active_run?.reconcile_active ||
+      (live?.active_run?.running_jobs ?? 0) > 0 ||
+      (live?.active_run?.pending_jobs ?? 0) > 0
   );
 
   useEffect(() => {
-    if (!adminKey.trim()) return;
-    fetchLive();
-    fetchSheetStatus(false);
-  }, [adminKey, fetchLive, fetchSheetStatus]);
+    if (!autoRefresh) return undefined;
+    const secondTimer = setInterval(() => {
+      setTickCountdown((prev) => {
+        if (prev <= 1) {
+          fetchLive({ recordTick: true });
+          fetchSheetStatus(false);
+          return 30;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(secondTimer);
+  }, [autoRefresh, fetchLive, fetchSheetStatus]);
 
   useEffect(() => {
-    if (!autoRefresh || !adminKey.trim() || authRequired) return undefined;
-    const liveTimer = setInterval(() => {
-      fetchLive();
-    }, 15000);
-    const sheetTimer = setInterval(() => {
-      fetchSheetStatus(false);
-    }, 30000);
-    return () => {
-      clearInterval(liveTimer);
-      clearInterval(sheetTimer);
-    };
-  }, [autoRefresh, adminKey, authRequired, fetchLive, fetchSheetStatus]);
+    if (!autoRefresh || !isQueueActive) return undefined;
+    const fastTimer = setInterval(() => {
+      fetchLive({ recordTick: false });
+    }, 5000);
+    return () => clearInterval(fastTimer);
+  }, [autoRefresh, isQueueActive, fetchLive]);
 
-  function handleUnlockSubmit(e) {
+  async function submitPipelineQueue(keyToUse) {
+    setRunningPipeline(true);
+    setBanner({ text: "Queueing Google Sheet sync & pipeline workers...", error: false });
+    try {
+      const res = await fetch("/api/v1/pipeline/run", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-API-Key": keyToUse
+        },
+        body: JSON.stringify({ enqueue_sources: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        setShowKeyPrompt(true);
+        throw new Error("Invalid X-Admin-API-Key. Please re-enter it.");
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+      setShowKeyPrompt(false);
+      const msg = `Queued ${data.sources_enqueued ?? 0} Sheet source(s) cleanly. Dashboard updates live every 5s while running and every 30s at idle.`;
+      setBanner({ text: msg, error: false });
+      await Promise.all([fetchLive({ recordTick: false }), fetchSheetStatus(false)]);
+    } catch (err) {
+      setBanner({ text: `Queue failed: ${err.message}`, error: true });
+    } finally {
+      setRunningPipeline(false);
+    }
+  }
+
+  function handleRunClick() {
+    const key = adminKey.trim();
+    if (!key) {
+      pendingActionRef.current = true;
+      setShowKeyPrompt(true);
+      setTimeout(() => adminKeyInputRef.current?.focus(), 50);
+      return;
+    }
+    submitPipelineQueue(key);
+  }
+
+  function handleSaveKey(e) {
     e.preventDefault();
     const trimmed = keyDraft.trim();
     if (!trimmed) {
@@ -133,88 +202,48 @@ export default function App() {
     try {
       window.sessionStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
     } catch {
-      // Ignore private-browsing storage limits
+      // Ignore private-browsing storage restrictions
     }
-    setLoading(true);
     setAdminKey(trimmed);
-    setAuthRequired(false);
-    setBanner({ text: "", error: false });
-  }
-
-  function handleLockDashboard() {
-    try {
-      window.sessionStorage.removeItem(ADMIN_KEY_STORAGE);
-    } catch {
-      // Ignore
-    }
-    setAdminKey("");
-    setKeyDraft("");
-    setAuthRequired(true);
-    setLive(null);
-    setSheetStatus(null);
-    setBanner({ text: "", error: false });
-  }
-
-  async function triggerPipelineRun() {
-    const key = adminKey.trim();
-    if (!key) {
-      setAuthRequired(true);
-      setBanner({
-        text: "Enter your X-Admin-API-Key to connect and start the pipeline.",
-        error: true
-      });
-      adminKeyInputRef.current?.focus();
-      return;
-    }
-    setRunningPipeline(true);
-    setBanner({ text: "Starting background ingestion & company intelligence run...", error: false });
-    try {
-      const res = await fetch("/api/v1/pipeline/run", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Admin-API-Key": key
-        },
-        body: JSON.stringify({ enqueue_sources: true })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        setAuthRequired(true);
-        throw new Error("Invalid X-Admin-API-Key");
-      }
-      if (!res.ok) {
-        throw new Error(data.detail || `HTTP ${res.status}`);
-      }
-      const msg = `Queued ${data.sources_enqueued ?? 0} source(s) for background processing. Dashboard progress refreshes every 15s.`;
-      setBanner({ text: msg, error: false });
-      await Promise.all([fetchLive(), fetchSheetStatus(false)]);
-    } catch (err) {
-      setBanner({ text: `Pipeline start failed: ${err.message}`, error: true });
-    } finally {
-      setRunningPipeline(false);
+    setShowKeyPrompt(false);
+    if (pendingActionRef.current) {
+      pendingActionRef.current = false;
+      submitPipelineQueue(trimmed);
     }
   }
 
   async function openCompanyDetail(row) {
     setSelectedCompany(row);
     setCompanyDetail(null);
-    if (!row.source_record_id || !adminKey.trim()) return;
+    if (!row.source_record_id) return;
     try {
-      const res = await fetch(
-        `/api/v1/companies/${encodeURIComponent(row.source_record_id)}`,
-        { headers: authHeaders() }
-      );
+      const res = await fetch(`/api/v1/companies/${encodeURIComponent(row.source_record_id)}`);
       if (res.ok) {
         const detail = await res.json();
         setCompanyDetail(detail);
       }
     } catch {
-      // Keep summary view open even if detail fetch fails transiently
+      // Keep summary open even if detail fetch fails transiently
     }
   }
 
   const sheet = live?.sheet;
   const items = live?.items || [];
+  const fitCounts = live?.fit_breakdown || {};
+
+  // Synchronous client filter guarantees clicking `fit` shows ONLY `fit` rows with 0ms lag
+  const visibleItems = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return items.filter((row) => {
+      const rowFit = row.fit || "pending";
+      if (fitFilter && rowFit !== fitFilter) return false;
+      if (q) {
+        const hay = `${row.source_row_id} ${row.company_name} ${row.website}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [items, fitFilter, searchText]);
 
   return (
     <div className="app-shell">
@@ -222,7 +251,7 @@ export default function App() {
         <div>
           <h1 className="brand-title">LH2 AI Lab Intel</h1>
           <div className="brand-sub">
-            Live Google Sheet Sync &rarr; Multi-Signal Collection &rarr; Postgres &rarr; LLM Fit &amp; Side-by-Side Write-Back
+            Google Sheets Sync &rarr; Multi-Signal Collection &rarr; Postgres &rarr; LLM Fit &amp; Side-by-Side Output
           </div>
         </div>
         <div className="topbar-links">
@@ -230,48 +259,106 @@ export default function App() {
             type="button"
             className="live-pill"
             onClick={() => setAutoRefresh((v) => !v)}
-            title="Toggle 15-second dashboard polling & 30-second Google Sheet check"
+            title="Toggle 30-second live window polling"
           >
-            <span className={`live-dot ${autoRefresh && !authRequired ? "" : "paused"}`} />
-            {autoRefresh && !authRequired ? "Live Sync: 15s" : "Auto-Refresh Paused"}
+            <span className={`live-dot ${autoRefresh ? "" : "paused"}`} />
+            {autoRefresh
+              ? isQueueActive
+                ? `Active · 30s tick in ${tickCountdown}s`
+                : `30s Tick: ${tickCountdown}s`
+              : "Auto-Refresh Paused"}
           </button>
-          <a className="nav-pill" href="/docs" target="_blank" rel="noreferrer">OpenAPI Docs</a>
+          <a className="nav-pill" href="/docs" target="_blank" rel="noreferrer">OpenAPI</a>
           <a className="nav-pill" href="/health" target="_blank" rel="noreferrer">Health</a>
-          <a className="nav-pill" href="/health/ready" target="_blank" rel="noreferrer">DB Ready</a>
-          {adminKey && !authRequired ? (
-            <button type="button" className="btn" onClick={handleLockDashboard}>
-              Disconnect Key
-            </button>
-          ) : null}
+          <a className="nav-pill" href="/api/v1/dashboard/live" target="_blank" rel="noreferrer">JSON</a>
+          <button
+            type="button"
+            className="btn-ghost-sm"
+            onClick={() => setShowKeyPrompt((v) => !v)}
+            title="Set or update hidden X-Admin-API-Key used for Queue Run"
+          >
+            {adminKey ? "Key Ready" : "Admin Key"}
+          </button>
         </div>
       </header>
 
-      {authRequired || !adminKey.trim() ? (
-        <section className="card unlock-card">
-          <div className="card-head" style={{ marginBottom: "0.75rem" }}>
-            <div>
-              <h2 className="card-title">Connect Live Google Sheet Dashboard</h2>
-              <p className="card-sub">
-                Enter your <code>ADMIN_API_KEY</code> once per browser session to enable live Google Sheet change detection, progress ETA charts, and pipeline start controls.
-              </p>
-            </div>
-          </div>
-          <form className="controls-bar" onSubmit={handleUnlockSubmit}>
+      {showKeyPrompt ? (
+        <section className="card key-popover">
+          <form className="controls-bar" onSubmit={handleSaveKey}>
+            <span className="small-muted" style={{ fontWeight: 600 }}>
+              X-Admin-API-Key (needed only to queue a pipeline run; stored for this tab):
+            </span>
             <input
               ref={adminKeyInputRef}
               className="input-control"
               type="password"
-              placeholder="Paste X-Admin-API-Key..."
+              placeholder="Paste ADMIN_API_KEY..."
               value={keyDraft}
               onChange={(e) => setKeyDraft(e.target.value)}
-              style={{ minWidth: "280px" }}
+              style={{ minWidth: "240px" }}
             />
             <button type="submit" className="btn btn-start-mint">
-              Unlock Live Dashboard
+              Save &amp; Continue
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                pendingActionRef.current = false;
+                setShowKeyPrompt(false);
+              }}
+            >
+              Hide
             </button>
           </form>
         </section>
       ) : null}
+
+      <section className="sheet-banner">
+        <div className="sheet-meta">
+          {sheet?.sheet_url ? (
+            <a className="sheet-btn" href={sheet.sheet_url} target="_blank" rel="noreferrer">
+              Open Live Google Sheet ({sheet.worksheet_name || "Sheet1"})
+            </a>
+          ) : (
+            <span className="tab-chip">Google Sheet Not Configured</span>
+          )}
+          <div>
+            <div className="small-muted">
+              Last Sync: <strong>{sheet?.last_synced_at || "Not synced yet"}</strong>
+              {sheet?.last_sync_status ? ` · ${sheet.last_sync_status}` : ""}
+            </div>
+            <div className="tab-chips" style={{ marginTop: "0.3rem" }}>
+              <span className="tab-chip">Input: {sheet?.worksheet_name || "Sheet1"} ({sheet?.range || "A:E"})</span>
+              <span className="tab-chip">Summary: {sheet?.results_worksheet || "Results"}</span>
+              <span className="tab-chip">Signals: {sheet?.evidence_worksheet || "Evidence"}</span>
+              <span className="tab-chip">Runs: {sheet?.runs_worksheet || "Pipeline Runs"}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="controls-bar">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setTickCountdown(30);
+              fetchLive({ recordTick: true });
+              fetchSheetStatus(true);
+            }}
+          >
+            Refresh Now
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={runningPipeline}
+            onClick={handleRunClick}
+          >
+            {runningPipeline ? "Queueing..." : "Queue Sync & Run"}
+          </button>
+        </div>
+      </section>
 
       {banner.text ? (
         <div className={`status-banner ${banner.error ? "error" : ""}`}>
@@ -279,240 +366,189 @@ export default function App() {
         </div>
       ) : null}
 
-      {!authRequired && adminKey.trim() ? (
-        <>
-          <section className="sheet-banner">
-            <div className="sheet-meta">
-              {sheet?.sheet_url ? (
-                <a className="sheet-btn" href={sheet.sheet_url} target="_blank" rel="noreferrer">
-                  Open Live Google Sheet ({sheet.worksheet_name || "Sheet1"})
-                </a>
-              ) : (
-                <span className="tab-chip">Google Sheet Not Configured</span>
-              )}
-              <div>
-                <div className="small-muted">
-                  Last Sync: <strong>{sheet?.last_synced_at || "Not synced yet"}</strong>
-                  {sheet?.last_sync_status ? ` · ${sheet.last_sync_status} (${sheet.last_sync_trigger || "run"})` : ""}
-                </div>
-                <div className="tab-chips" style={{ marginTop: "0.3rem" }}>
-                  <span className="tab-chip">Input: {sheet?.worksheet_name || "Sheet1"} ({sheet?.range || "A:E"})</span>
-                  <span className="tab-chip">Summary: {sheet?.results_worksheet || "Results"}</span>
-                  <span className="tab-chip">Signals: {sheet?.evidence_worksheet || "Evidence"}</span>
-                  <span className="tab-chip">Runs: {sheet?.runs_worksheet || "Pipeline Runs"}</span>
-                </div>
-              </div>
-            </div>
+      <SheetSyncBanner
+        sheetStatus={
+          sheetStatus
+            ? { ...sheetStatus, active_run: live?.active_run || sheetStatus.active_run }
+            : null
+        }
+        checkingSheet={checkingSheet}
+        startingRun={runningPipeline}
+        onCheckNow={() => fetchSheetStatus(true)}
+        onStartDetected={handleRunClick}
+      />
 
-            <div className="controls-bar">
-              <input
-                className="input-control"
-                type="text"
-                placeholder="Search ID, company, site..."
-                value={searchText}
-                onChange={(e) => setSearchText(e.target.value)}
-              />
-              <select
-                className="select-control"
-                value={fitFilter}
-                onChange={(e) => setFitFilter(e.target.value)}
-              >
-                <option value="">All verdicts</option>
-                <option value="fit">fit</option>
-                <option value="partial_fit">partial_fit</option>
-                <option value="not_fit">not_fit</option>
-                <option value="needs_review">needs_review</option>
-                <option value="insufficient_data">insufficient_data</option>
-              </select>
-              <button type="button" className="btn" onClick={fetchLive}>
-                Refresh
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={runningPipeline}
-                onClick={triggerPipelineRun}
-              >
-                {runningPipeline ? "Queueing..." : "Trigger Pipeline Run"}
-              </button>
-            </div>
-          </section>
+      <section className="charts-grid-3">
+        <ChangeBarChart
+          stats={live?.ingestion_stats}
+          window30s={live?.window_30s}
+          tickHistory={tickHistory}
+        />
+        <EtaPieChart
+          progress={live?.progress}
+          fitBreakdown={live?.fit_breakdown}
+          latestBatch={live?.latest_batch}
+        />
+        <Last30MinPieChart window30m={live?.window_30m} />
+      </section>
 
-          <SheetSyncBanner
-            sheetStatus={
-              sheetStatus
-                ? { ...sheetStatus, active_run: live?.active_run || sheetStatus.active_run }
-                : null
-            }
-            checkingSheet={checkingSheet}
-            startingRun={runningPipeline}
-            onCheckNow={() => fetchSheetStatus(true)}
-            onStartDetected={triggerPipelineRun}
-          />
+      <section className="split-table-card">
+        <div className="split-header">
+          <div>
+            <h2 className="card-title">Google Sheet Input &amp; Same Output Beside It</h2>
+            <p className="card-sub">
+              Showing <strong>{visibleItems.length}</strong>{" "}
+              {fitFilter ? `"${fitFilter}"` : ""} of <strong>{live?.progress?.total_companies ?? visibleItems.length}</strong> companies — click any row for full evidence &amp; reasoning.
+            </p>
+          </div>
 
-          <section className="charts-grid">
-            <ChangeBarChart stats={live?.ingestion_stats} />
-            <EtaPieChart
-              progress={live?.progress}
-              fitBreakdown={live?.fit_breakdown}
-              latestBatch={live?.latest_batch}
+          <div className="controls-bar">
+            <input
+              className="input-control"
+              type="text"
+              placeholder="Search ID, company, site..."
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
             />
-          </section>
+            <select
+              className="select-control"
+              aria-label="Filter by Fit Verdict"
+              value={fitFilter}
+              onChange={(e) => setFitFilter(e.target.value)}
+            >
+              {FIT_OPTIONS.map((opt) => (
+                <option key={opt.key || "all"} value={opt.key}>
+                  {opt.key ? `${opt.label} (${fitCounts[opt.key] ?? 0})` : `All verdicts (${live?.progress?.total_companies ?? 0})`}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
 
-          <section className="split-table-card">
-            <div className="split-header">
-              <div>
-                <h2 className="card-title">Google Sheet Input &amp; Same Output Beside It</h2>
-                <p className="card-sub">
-                  Showing {items.length} of {live?.count ?? 0} companies (click any row to inspect HTTPX, RSS &amp; Playwright signals).
-                </p>
-              </div>
-              <div className="legend-group">
-                <span className="legend-box sheet-side">Google Sheet Input (A:E)</span>
-                <span className="legend-box output-side">Same Sheet Output Written Back (F:X + Results)</span>
-              </div>
-            </div>
+        <div className="filter-pill-row">
+          {FIT_OPTIONS.map((opt) => {
+            const active = fitFilter === opt.key;
+            const countVal = opt.key ? fitCounts[opt.key] ?? 0 : live?.progress?.total_companies ?? 0;
+            return (
+              <button
+                key={opt.key || "all"}
+                type="button"
+                className={`filter-pill ${opt.key || "all"} ${active ? "active" : ""}`}
+                onClick={() => setFitFilter(opt.key)}
+              >
+                {opt.label} ({countVal})
+              </button>
+            );
+          })}
+        </div>
 
-            <div className="table-scroll">
-              <table className="side-table">
-                <thead>
-                  <tr className="group-row">
-                    <th colSpan="5" className="th-sheet">Google Sheet Input (Columns A–E)</th>
-                    <th colSpan="11" className="th-output th-divider">Evaluated Intelligence Output (Written Back to Columns F+ &amp; Results)</th>
-                  </tr>
-                  <tr>
-                    <th className="th-sheet">#</th>
-                    <th className="th-sheet">Company ID</th>
-                    <th className="th-sheet">Company</th>
-                    <th className="th-sheet">Website</th>
-                    <th className="th-sheet">Notes</th>
+        <div className="table-scroll">
+          <table className="side-table">
+            <thead>
+              <tr>
+                <th className="th-sheet" style={{ width: "44px" }}>#</th>
+                <th className="th-sheet" style={{ minWidth: "92px" }}>Sheet ID</th>
+                <th className="th-sheet" style={{ minWidth: "150px" }}>Company (Input)</th>
+                <th className="th-sheet" style={{ minWidth: "160px" }}>Website (Input)</th>
 
-                    <th className="th-output th-divider">Fit Verdict</th>
-                    <th className="th-output">Score / Conf</th>
-                    <th className="th-output">Browser</th>
-                    <th className="th-output">Evidence</th>
-                    <th className="th-output">Processing</th>
-                    <th className="th-output">Matching Criteria</th>
-                    <th className="th-output">Missing Criteria</th>
-                    <th className="th-output">Reasoning &amp; Follow-up</th>
-                    <th className="th-output">Evidence URLs</th>
-                    <th className="th-output">Model / Time (IST)</th>
-                    <th className="th-output">Sheet Sync</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {loading && !live ? (
-                    <tr>
-                      <td colSpan="16" className="small-muted" style={{ padding: "1.25rem" }}>
-                        Loading live Google Sheet telemetry...
+                <th className="th-output th-divider" style={{ minWidth: "110px" }}>Fit Verdict</th>
+                <th className="th-output" style={{ minWidth: "90px" }}>Score / Conf</th>
+                <th className="th-output" style={{ minWidth: "96px" }}>Browser</th>
+                <th className="th-output" style={{ minWidth: "92px" }}>Evidence</th>
+                <th className="th-output" style={{ minWidth: "96px" }}>Status</th>
+                <th className="th-output" style={{ minWidth: "260px" }}>Reasoning Summary</th>
+                <th className="th-output" style={{ minWidth: "155px" }}>Model / Evaluated</th>
+                <th className="th-output" style={{ minWidth: "90px" }}>Sheet Sync</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading && !live ? (
+                <tr>
+                  <td colSpan="12" className="small-muted" style={{ padding: "1.5rem" }}>
+                    Loading live Google Sheet telemetry...
+                  </td>
+                </tr>
+              ) : visibleItems.length === 0 ? (
+                <tr>
+                  <td colSpan="12" className="small-muted" style={{ padding: "1.5rem" }}>
+                    No companies match {fitFilter ? `"${fitFilter}"` : "this filter"}.
+                  </td>
+                </tr>
+              ) : (
+                visibleItems.map((row) => {
+                  const siteHref = safeUrl(row.website);
+                  return (
+                    <tr key={row.source_row_id} onClick={() => openCompanyDetail(row)}>
+                      <td className="td-sheet num-tabular">{row.row_order}</td>
+                      <td className="td-sheet">
+                        <strong>{row.source_row_id}</strong>
+                      </td>
+                      <td className="td-sheet">
+                        <div className="cell-strong">{row.company_name}</div>
+                        {row.notes ? <div className="clamp-1 small-muted">{row.notes}</div> : null}
+                      </td>
+                      <td className="td-sheet" onClick={(e) => e.stopPropagation()}>
+                        {siteHref ? (
+                          <a className="cell-link clamp-1" href={siteHref} target="_blank" rel="noreferrer">
+                            {row.website.replace(/^https?:\/\//, "")}
+                          </a>
+                        ) : (
+                          row.website || "—"
+                        )}
+                      </td>
+
+                      <td className="td-output th-divider">
+                        <span className={`badge ${row.fit || "pending"}`}>
+                          {row.fit || "pending"}
+                        </span>
+                      </td>
+                      <td className="td-output num-tabular" style={{ whiteSpace: "nowrap" }}>
+                        {row.fit_score != null ? (
+                          <>
+                            <strong>{row.fit_score}/100</strong>
+                            <div className="small-muted">conf {row.confidence_score}</div>
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="td-output">
+                        <span className={`badge ${row.browser_verification}`}>
+                          {row.browser_verification}
+                        </span>
+                      </td>
+                      <td className="td-output">
+                        <span className={`badge ${row.evidence_status}`}>
+                          {row.evidence_status}
+                        </span>
+                      </td>
+                      <td className="td-output">
+                        <span className={`badge ${row.processing_status}`}>
+                          {row.processing_status}
+                        </span>
+                      </td>
+                      <td className="td-output">
+                        <div className="clamp-2">{row.reasoning || "Waiting in queue..."}</div>
+                      </td>
+                      <td className="td-output">
+                        <div className="clamp-1">{row.llm_model || "—"}</div>
+                        <div className="small-muted num-tabular">
+                          {row.evaluated_at || row.last_processed_at || "—"}
+                        </div>
+                      </td>
+                      <td className="td-output">
+                        <span className={`badge ${row.sheet_sync_status}`}>
+                          {row.sheet_sync_status}
+                        </span>
                       </td>
                     </tr>
-                  ) : items.length === 0 ? (
-                    <tr>
-                      <td colSpan="16" className="small-muted" style={{ padding: "1.25rem" }}>
-                        No companies match this filter yet. Add rows to your Google Sheet or click Sync &amp; Start.
-                      </td>
-                    </tr>
-                  ) : (
-                    items.map((row) => {
-                      const siteHref = safeUrl(row.website);
-                      return (
-                        <tr key={row.source_record_id || row.source_row_id} onClick={() => openCompanyDetail(row)}>
-                          <td className="td-sheet">{row.row_order}</td>
-                          <td className="td-sheet"><strong>{row.source_row_id}</strong></td>
-                          <td className="td-sheet col-narrow">
-                            <strong>{row.company_name}</strong>
-                          </td>
-                          <td className="td-sheet col-narrow" onClick={(e) => e.stopPropagation()}>
-                            {siteHref ? (
-                              <a className="cell-link" href={siteHref} target="_blank" rel="noreferrer">
-                                {row.website}
-                              </a>
-                            ) : (
-                              row.website || "—"
-                            )}
-                          </td>
-                          <td className="td-sheet col-narrow small-muted">
-                            {row.notes || row.description || "—"}
-                          </td>
-
-                          <td className="td-output th-divider">
-                            <span className={`badge ${row.fit || "pending"}`}>
-                              {row.fit || "pending"}
-                            </span>
-                          </td>
-                          <td className="td-output" style={{ whiteSpace: "nowrap" }}>
-                            {row.fit_score != null ? (
-                              <>
-                                <strong>{row.fit_score}/100</strong>
-                                <div className="small-muted">conf {row.confidence_score}</div>
-                              </>
-                            ) : (
-                              "—"
-                            )}
-                          </td>
-                          <td className="td-output">
-                            <span className={`badge ${row.browser_verification}`}>
-                              {row.browser_verification}
-                            </span>
-                          </td>
-                          <td className="td-output">
-                            <span className={`badge ${row.evidence_status}`}>
-                              {row.evidence_status}
-                            </span>
-                          </td>
-                          <td className="td-output">
-                            <span className={`badge ${row.processing_status}`}>
-                              {row.processing_status}
-                            </span>
-                          </td>
-                          <td className="td-output col-med">
-                            {(row.matching_criteria || []).length ? row.matching_criteria.join("; ") : "—"}
-                          </td>
-                          <td className="td-output col-med">
-                            {(row.missing_criteria || []).length ? row.missing_criteria.join("; ") : "—"}
-                          </td>
-                          <td className="td-output col-wide">
-                            <div>{row.reasoning || "Waiting in queue..."}</div>
-                            {row.follow_up_question ? (
-                              <div className="small-muted" style={{ marginTop: "0.25rem" }}>
-                                Follow-up: {row.follow_up_question}
-                              </div>
-                            ) : null}
-                          </td>
-                          <td className="td-output col-med" onClick={(e) => e.stopPropagation()}>
-                            {(row.evidence_urls || []).slice(0, 3).map((u) => {
-                              const href = safeUrl(u);
-                              if (!href) return null;
-                              return (
-                                <div key={u}>
-                                  <a className="cell-link" href={href} target="_blank" rel="noreferrer">
-                                    {u.replace(/^https?:\/\//, "").slice(0, 36)}
-                                    {u.length > 44 ? "..." : ""}
-                                  </a>
-                                </div>
-                              );
-                            })}
-                          </td>
-                          <td className="td-output col-narrow">
-                            <div>{row.llm_model || "—"}</div>
-                            <div className="small-muted">{row.evaluated_at || row.last_processed_at || "—"}</div>
-                          </td>
-                          <td className="td-output">
-                            <span className={`badge ${row.sheet_sync_status}`}>
-                              {row.sheet_sync_status}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </>
-      ) : null}
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {selectedCompany ? (
         <div className="modal-backdrop" onClick={() => setSelectedCompany(null)}>
@@ -535,8 +571,18 @@ export default function App() {
               {selectedCompany.fit_score != null ? `(${selectedCompany.fit_score}/100 · conf ${selectedCompany.confidence_score})` : ""}
               <p style={{ margin: "0.5rem 0 0" }}>{selectedCompany.reasoning || "Not evaluated yet."}</p>
               {selectedCompany.follow_up_question ? (
-                <p className="small-muted" style={{ margin: "0.4rem 0 0" }}>
-                  Follow-up: {selectedCompany.follow_up_question}
+                <p className="small-muted" style={{ margin: "0.45rem 0 0" }}>
+                  <strong>Follow-up:</strong> {selectedCompany.follow_up_question}
+                </p>
+              ) : null}
+              {(selectedCompany.matching_criteria || []).length > 0 ? (
+                <p className="small-muted" style={{ margin: "0.45rem 0 0" }}>
+                  <strong>Matching:</strong> {selectedCompany.matching_criteria.join("; ")}
+                </p>
+              ) : null}
+              {(selectedCompany.missing_criteria || []).length > 0 ? (
+                <p className="small-muted" style={{ margin: "0.35rem 0 0" }}>
+                  <strong>Missing:</strong> {selectedCompany.missing_criteria.join("; ")}
                 </p>
               ) : null}
             </div>

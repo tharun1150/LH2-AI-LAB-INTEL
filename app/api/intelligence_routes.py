@@ -1,11 +1,11 @@
 import uuid
 from collections.abc import AsyncIterator
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -28,6 +28,7 @@ from app.models.intelligence_job import IntelligenceJob
 from app.models.source_company_record import SourceCompanyRecord
 from app.models.reconciliation_request import ReconciliationRequest
 from app.models.spreadsheet_source import DataSource
+from app.models.sync_run_item import SyncRunItem
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
 from app.services.sheet_probe import (
@@ -115,89 +116,86 @@ def _serialize_verdict_summary(
 @router.get("/companies", dependencies=[Depends(require_admin_api_key)])
 async def list_companies(
     fit: Optional[
-        Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
+        Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data", "pending"]
     ] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_api_db_session),
 ) -> dict[str, Any]:
-    """List ingested companies along with their latest intelligence verdict."""
-    records = list(
+    """List companies using only each record's latest job, run, and verdict."""
+    latest_jobs = (
+        select(
+            IntelligenceJob.source_record_id.label("source_record_id"),
+            IntelligenceJob.id.label("job_id"),
+        )
+        .distinct(IntelligenceJob.source_record_id)
+        .order_by(
+            IntelligenceJob.source_record_id,
+            IntelligenceJob.created_at.desc(),
+            IntelligenceJob.id.desc(),
+        )
+        .subquery()
+    )
+    latest_runs = (
+        select(
+            ResearchRun.source_company_record_id.label("source_record_id"),
+            ResearchRun.id.label("run_id"),
+        )
+        .distinct(ResearchRun.source_company_record_id)
+        .order_by(
+            ResearchRun.source_company_record_id,
+            ResearchRun.started_at.desc(),
+            ResearchRun.id.desc(),
+        )
+        .subquery()
+    )
+    latest_verdicts = (
+        select(
+            latest_runs.c.source_record_id,
+            Verdict.id.label("verdict_id"),
+        )
+        .join(Verdict, Verdict.research_run_id == latest_runs.c.run_id)
+        .distinct(latest_runs.c.source_record_id)
+        .order_by(
+            latest_runs.c.source_record_id,
+            Verdict.created_at.desc(),
+            Verdict.id.desc(),
+        )
+        .subquery()
+    )
+    stmt = (
+        select(SourceCompanyRecord, IntelligenceJob, ResearchRun, Verdict)
+        .select_from(SourceCompanyRecord)
+        .outerjoin(latest_jobs, latest_jobs.c.source_record_id == SourceCompanyRecord.id)
+        .outerjoin(IntelligenceJob, IntelligenceJob.id == latest_jobs.c.job_id)
+        .outerjoin(latest_runs, latest_runs.c.source_record_id == SourceCompanyRecord.id)
+        .outerjoin(ResearchRun, ResearchRun.id == latest_runs.c.run_id)
+        .outerjoin(latest_verdicts, latest_verdicts.c.source_record_id == SourceCompanyRecord.id)
+        .outerjoin(Verdict, Verdict.id == latest_verdicts.c.verdict_id)
+    )
+    if fit == "pending":
+        stmt = stmt.where(Verdict.id.is_(None))
+    elif fit is not None:
+        stmt = stmt.where(Verdict.fit == fit)
+
+    total = int(
         (
             await session.execute(
-                select(SourceCompanyRecord)
-                .order_by(SourceCompanyRecord.updated_at.desc())
+                select(func.count()).select_from(stmt.order_by(None).subquery())
             )
-        )
-        .scalars()
-        .all()
+        ).scalar_one()
     )
-    if not records:
-        return {"count": 0, "items": []}
-
-    src_ids = [r.id for r in records]
-    jobs = list(
-        (
-            await session.execute(
-                select(IntelligenceJob)
-                .where(IntelligenceJob.source_record_id.in_(src_ids))
-                .order_by(IntelligenceJob.created_at.desc())
-            )
+    rows = (
+        await session.execute(
+            stmt.order_by(SourceCompanyRecord.updated_at.desc(), SourceCompanyRecord.id.desc())
+            .offset(offset)
+            .limit(limit)
         )
-        .scalars()
-        .all()
-    )
-    latest_job_by_src: dict[uuid.UUID, IntelligenceJob] = {}
-    for job in jobs:
-        latest_job_by_src.setdefault(job.source_record_id, job)
-
-    runs = list(
-        (
-            await session.execute(
-                select(ResearchRun)
-                .where(ResearchRun.source_company_record_id.in_(src_ids))
-                .order_by(ResearchRun.started_at.desc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-    latest_run_by_src: dict[uuid.UUID, ResearchRun] = {}
-    for run in runs:
-        latest_run_by_src.setdefault(run.source_company_record_id, run)
-
-    run_ids = [r.id for r in runs]
-    verdicts = (
-        list(
-            (
-                await session.execute(
-                    select(Verdict)
-                    .where(Verdict.research_run_id.in_(run_ids))
-                    .order_by(Verdict.created_at.desc())
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if run_ids
-        else []
-    )
-    verdict_by_run: dict[uuid.UUID, Verdict] = {v.research_run_id: v for v in verdicts}
-    latest_verdict_by_src: dict[uuid.UUID, Verdict] = {}
-    for run in runs:
-        if run.source_company_record_id not in latest_verdict_by_src and run.id in verdict_by_run:
-            latest_verdict_by_src[run.source_company_record_id] = verdict_by_run[run.id]
-
-    verdict_ids = [v.id for v in latest_verdict_by_src.values()]
+    ).all()
+    verdict_ids = [verdict.id for _, _, _, verdict in rows if verdict is not None]
     urls_by_verdict = await _evidence_urls_by_verdict(session, verdict_ids)
-
-    items: list[dict[str, Any]] = []
-    for rec in records:
-        verdict = latest_verdict_by_src.get(rec.id)
-        if fit is not None and (verdict is None or verdict.fit != fit):
-            continue
-        job = latest_job_by_src.get(rec.id)
-        run = latest_run_by_src.get(rec.id)
+    items = []
+    for rec, job, run, verdict in rows:
         items.append(
             {
                 "source_row_id": rec.source_row_id,
@@ -236,9 +234,7 @@ async def list_companies(
                 ),
             }
         )
-
-    paged = items[offset : offset + limit]
-    return {"count": len(items), "items": paged}
+    return {"count": total, "items": items}
 
 
 @router.get("/companies/{source_record_id}", dependencies=[Depends(require_admin_api_key)])
@@ -562,10 +558,123 @@ def _extract_assessment_lists(assessments: Any) -> tuple[list[str], list[str]]:
     return matching, missing
 
 
+async def _load_window_metrics(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    remaining_rows: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    cutoff_30s = now - timedelta(seconds=30)
+    cutoff_30m = now - timedelta(minutes=30)
+
+    def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    sync_rows = (
+        await session.execute(
+            select(SyncRunItem.classification, SyncRunItem.created_at).where(
+                SyncRunItem.created_at >= cutoff_30m
+            )
+        )
+    ).all()
+    new_30s = changed_30s = unchanged_30s = 0
+    new_30m = changed_30m = unchanged_30m = 0
+    for classification, created_at in sync_rows:
+        ts = _as_utc(created_at)
+        in_30s = ts is not None and ts >= cutoff_30s
+        if classification == "new":
+            new_30m += 1
+            if in_30s:
+                new_30s += 1
+        elif classification == "modified":
+            changed_30m += 1
+            if in_30s:
+                changed_30s += 1
+        elif classification == "unchanged":
+            unchanged_30m += 1
+            if in_30s:
+                unchanged_30s += 1
+
+    job_rows = (
+        await session.execute(
+            select(
+                IntelligenceJob.status,
+                IntelligenceJob.completed_at,
+                IntelligenceJob.created_at,
+            ).where(
+                or_(
+                    IntelligenceJob.completed_at >= cutoff_30m,
+                    IntelligenceJob.created_at >= cutoff_30m,
+                )
+            )
+        )
+    ).all()
+    done_30s = failed_30s = 0
+    done_30m = failed_30m = 0
+    for j_status, comp_at, created_at in job_rows:
+        ts = _as_utc(comp_at) or _as_utc(created_at)
+        if ts is None or ts < cutoff_30m:
+            continue
+        in_30s = ts >= cutoff_30s
+        if j_status == "completed":
+            done_30m += 1
+            if in_30s:
+                done_30s += 1
+        elif j_status == "failed":
+            failed_30m += 1
+            if in_30s:
+                failed_30s += 1
+
+    verdict_rows_30m = (
+        await session.execute(
+            select(Verdict.fit, func.count(Verdict.id))
+            .where(Verdict.created_at >= cutoff_30m)
+            .group_by(Verdict.fit)
+        )
+    ).all()
+    fit_counts_30m = {
+        "fit": 0,
+        "partial_fit": 0,
+        "not_fit": 0,
+        "needs_review": 0,
+        "insufficient_data": 0,
+    }
+    for v_fit, cnt in verdict_rows_30m:
+        if v_fit in fit_counts_30m:
+            fit_counts_30m[v_fit] = int(cnt)
+
+    window_30s = {
+        "window_seconds": 30,
+        "done": done_30s,
+        "failed": failed_30s,
+        "new": new_30s,
+        "changed": changed_30s,
+        "unchanged": unchanged_30s,
+    }
+    window_30m = {
+        "window_minutes": 30,
+        "done": done_30m,
+        "failed": failed_30m,
+        "remaining": remaining_rows,
+        "new": new_30m,
+        "changed": changed_30m,
+        "unchanged": unchanged_30m,
+        "fit": fit_counts_30m["fit"],
+        "partial_fit": fit_counts_30m["partial_fit"],
+        "not_fit": fit_counts_30m["not_fit"],
+        "needs_review": fit_counts_30m["needs_review"],
+        "insufficient_data": fit_counts_30m["insufficient_data"],
+        "rate_per_min": round(done_30m / 30.0, 2),
+    }
+    return window_30s, window_30m
+
+
 @router.get("/dashboard/live", dependencies=[Depends(require_admin_api_key)])
 async def get_live_dashboard(
     fit: Optional[
-        Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data"]
+        Literal["fit", "partial_fit", "not_fit", "needs_review", "insufficient_data", "pending"]
     ] = Query(default=None),
     search: Optional[str] = Query(default=None),
     limit: int = Query(default=250, ge=1, le=1000),
@@ -626,73 +735,136 @@ async def get_live_dashboard(
             )
         ).scalar_one_or_none() or latest_ingestion
 
-    records = list(
+    latest_jobs = (
+        select(
+            IntelligenceJob.source_record_id.label("source_record_id"),
+            IntelligenceJob.id.label("job_id"),
+        )
+        .distinct(IntelligenceJob.source_record_id)
+        .order_by(
+            IntelligenceJob.source_record_id,
+            IntelligenceJob.created_at.desc(),
+            IntelligenceJob.id.desc(),
+        )
+        .subquery()
+    )
+    latest_runs = (
+        select(
+            ResearchRun.source_company_record_id.label("source_record_id"),
+            ResearchRun.id.label("run_id"),
+        )
+        .distinct(ResearchRun.source_company_record_id)
+        .order_by(
+            ResearchRun.source_company_record_id,
+            ResearchRun.started_at.desc(),
+            ResearchRun.id.desc(),
+        )
+        .subquery()
+    )
+    latest_verdicts = (
+        select(
+            ResearchRun.source_company_record_id.label("source_record_id"),
+            Verdict.id.label("verdict_id"),
+            Verdict.fit.label("fit"),
+        )
+        .join(Verdict, Verdict.research_run_id == ResearchRun.id)
+        .distinct(ResearchRun.source_company_record_id)
+        .order_by(
+            ResearchRun.source_company_record_id,
+            Verdict.created_at.desc(),
+            Verdict.id.desc(),
+        )
+        .subquery()
+    )
+
+    def latest_rows_query():
+        return (
+            select(SourceCompanyRecord, IntelligenceJob, ResearchRun, Verdict)
+            .select_from(SourceCompanyRecord)
+            .outerjoin(
+                latest_jobs,
+                latest_jobs.c.source_record_id == SourceCompanyRecord.id,
+            )
+            .outerjoin(IntelligenceJob, IntelligenceJob.id == latest_jobs.c.job_id)
+            .outerjoin(
+                latest_runs,
+                latest_runs.c.source_record_id == SourceCompanyRecord.id,
+            )
+            .outerjoin(ResearchRun, ResearchRun.id == latest_runs.c.run_id)
+            .outerjoin(
+                latest_verdicts,
+                latest_verdicts.c.source_record_id == SourceCompanyRecord.id,
+            )
+            .outerjoin(Verdict, Verdict.id == latest_verdicts.c.verdict_id)
+            .where(SourceCompanyRecord.source_status != "inactive")
+        )
+
+    stats_rows = (
+        await session.execute(
+            latest_rows_query()
+            .with_only_columns(
+                IntelligenceJob.status,
+                Verdict.fit,
+                func.count(SourceCompanyRecord.id),
+            )
+            .group_by(IntelligenceJob.status, Verdict.fit)
+        )
+    ).all()
+    completed_rows = pending_rows = running_rows = failed_rows = total_companies = 0
+    fit_breakdown = {
+        "fit": 0,
+        "partial_fit": 0,
+        "not_fit": 0,
+        "needs_review": 0,
+        "insufficient_data": 0,
+        "pending": 0,
+    }
+    for job_status, fit_value, row_count in stats_rows:
+        count_value = int(row_count)
+        total_companies += count_value
+        if job_status == "completed" or (job_status is None and fit_value is not None):
+            completed_rows += count_value
+        elif job_status == "running":
+            running_rows += count_value
+        elif job_status in {"failed", "cancelled"}:
+            failed_rows += count_value
+        else:
+            pending_rows += count_value
+        bucket = fit_value if fit_value in fit_breakdown else "pending"
+        fit_breakdown[bucket] += count_value
+
+    search_needle = search.strip() if search and search.strip() else None
+    filtered_stmt = latest_rows_query()
+    if fit == "pending":
+        filtered_stmt = filtered_stmt.where(Verdict.id.is_(None))
+    elif fit is not None:
+        filtered_stmt = filtered_stmt.where(Verdict.fit == fit)
+    if search_needle is not None:
+        pattern = f"%{search_needle}%"
+        filtered_stmt = filtered_stmt.where(
+            or_(
+                SourceCompanyRecord.source_row_id.ilike(pattern),
+                SourceCompanyRecord.source_company_name.ilike(pattern),
+                SourceCompanyRecord.source_website.ilike(pattern),
+            )
+        )
+    filtered_count = int(
         (
             await session.execute(
-                select(SourceCompanyRecord)
-                .where(SourceCompanyRecord.source_status != "inactive")
-                .order_by(SourceCompanyRecord.source_row_id.asc())
+                select(func.count()).select_from(filtered_stmt.order_by(None).subquery())
             )
-        )
-        .scalars()
-        .all()
+        ).scalar_one()
     )
-
-    src_ids = [r.id for r in records]
-    jobs = (
-        list(
-            (
-                await session.execute(
-                    select(IntelligenceJob)
-                    .where(IntelligenceJob.source_record_id.in_(src_ids))
-                    .order_by(IntelligenceJob.created_at.desc())
-                )
-            )
-            .scalars()
-            .all()
+    page_rows = (
+        await session.execute(
+            filtered_stmt
+            .order_by(SourceCompanyRecord.source_row_id.asc(), SourceCompanyRecord.id.asc())
+            .offset(offset)
+            .limit(limit)
         )
-        if src_ids
-        else []
-    )
-    latest_job_by_src: dict[uuid.UUID, IntelligenceJob] = {}
-    for job in jobs:
-        latest_job_by_src.setdefault(job.source_record_id, job)
-
-    runs = (
-        list(
-            (
-                await session.execute(
-                    select(ResearchRun)
-                    .where(ResearchRun.source_company_record_id.in_(src_ids))
-                    .order_by(ResearchRun.started_at.desc())
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if src_ids
-        else []
-    )
-    latest_run_by_src: dict[uuid.UUID, ResearchRun] = {}
-    for run in runs:
-        latest_run_by_src.setdefault(run.source_company_record_id, run)
-
-    run_ids = [r.id for r in latest_run_by_src.values()]
-    verdicts = (
-        list(
-            (
-                await session.execute(
-                    select(Verdict).where(Verdict.research_run_id.in_(run_ids))
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if run_ids
-        else []
-    )
-    verdict_by_run: dict[uuid.UUID, Verdict] = {v.research_run_id: v for v in verdicts}
-    verdict_ids = [v.id for v in verdicts]
+    ).all()
+    run_ids = list({run.id for _, _, run, _ in page_rows if run is not None})
+    verdict_ids = list({verdict.id for _, _, _, verdict in page_rows if verdict is not None})
     urls_by_verdict = await _evidence_urls_by_verdict(session, verdict_ids)
 
     signal_rows = (
@@ -711,10 +883,7 @@ async def get_live_dashboard(
         if run_ids
         else []
     )
-    browser_task_by_run: dict[uuid.UUID, SignalTask] = {
-        t.research_run_id: t for t in signal_rows
-    }
-
+    browser_task_by_run = {task.research_run_id: task for task in signal_rows}
     sync_rows = (
         list(
             (
@@ -731,61 +900,18 @@ async def get_live_dashboard(
         else []
     )
     sync_status_by_verdict: dict[uuid.UUID, str] = {}
-    for s in sync_rows:
-        sync_status_by_verdict.setdefault(s.verdict_id, s.status)
+    for sync_row in sync_rows:
+        sync_status_by_verdict.setdefault(sync_row.verdict_id, sync_row.status)
 
-    # Progress and verdict breakdown across all active tracked rows
-    completed_rows = 0
-    pending_rows = 0
-    running_rows = 0
-    failed_rows = 0
-    fit_breakdown = {
-        "fit": 0,
-        "partial_fit": 0,
-        "not_fit": 0,
-        "needs_review": 0,
-        "insufficient_data": 0,
-        "pending": 0,
-    }
-
-    search_needle = search.strip().lower() if search and search.strip() else None
     all_rows_payload: list[dict[str, Any]] = []
-
-    for idx, rec in enumerate(records, start=1):
-        job = latest_job_by_src.get(rec.id)
-        run = latest_run_by_src.get(rec.id)
-        verdict = verdict_by_run.get(run.id) if run is not None else None
+    for idx, (rec, job, run, verdict) in enumerate(page_rows, start=offset + 1):
         browser_task = browser_task_by_run.get(run.id) if run is not None else None
-
         if job is not None:
-            j_status = job.status
-            if j_status == "completed":
-                completed_rows += 1
-            elif j_status == "running":
-                running_rows += 1
-            elif j_status in {"failed", "cancelled"}:
-                failed_rows += 1
-            else:
-                pending_rows += 1
-            processing_status = "processing" if j_status == "running" else j_status
+            processing_status = "processing" if job.status == "running" else job.status
         elif verdict is not None:
-            completed_rows += 1
             processing_status = "completed"
         else:
-            pending_rows += 1
             processing_status = "pending"
-
-        if verdict is not None:
-            fit_breakdown[verdict.fit] = fit_breakdown.get(verdict.fit, 0) + 1
-        else:
-            fit_breakdown["pending"] += 1
-
-        if fit is not None and (verdict is None or verdict.fit != fit):
-            continue
-        if search_needle is not None:
-            haystack = f"{rec.source_row_id} {rec.source_company_name} {rec.source_website}".lower()
-            if search_needle not in haystack:
-                continue
 
         job_verdict = job.verdict if job and isinstance(job.verdict, dict) else {}
         matching_c, missing_c = _extract_assessment_lists(
@@ -872,7 +998,6 @@ async def get_live_dashboard(
     )
     latest_batch = batches[0] if batches else None
     remaining_rows = pending_rows + running_rows
-    total_companies = len(records)
 
     avg_seconds_per_row: Optional[float] = None
     eta_source = "complete"
@@ -949,7 +1074,12 @@ async def get_live_dashboard(
         else 0.0
     )
 
-    paged_items = all_rows_payload[offset : offset + limit]
+    window_30s, window_30m = await _load_window_metrics(
+        session,
+        now=now,
+        remaining_rows=remaining_rows,
+    )
+
     return {
         "generated_at": format_sheet_timestamp(now, tz_name),
         "sheet": {
@@ -1036,8 +1166,10 @@ async def get_live_dashboard(
             else None
         ),
         "active_run": await _load_queue_state(session),
-        "count": len(all_rows_payload),
-        "items": paged_items,
+        "window_30s": window_30s,
+        "window_30m": window_30m,
+        "count": filtered_count,
+        "items": all_rows_payload,
     }
 
 

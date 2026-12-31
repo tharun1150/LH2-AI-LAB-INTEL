@@ -49,6 +49,11 @@ class IntelligenceJob(Base):
             "available_at",
             postgresql_where=text("status IN ('pending', 'running')"),
         ),
+        Index(
+            "idx_intelligence_jobs_source_created",
+            "source_record_id",
+            text("created_at DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

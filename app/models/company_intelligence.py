@@ -71,6 +71,11 @@ class ResearchRun(Base):
             name="status",
         ),
         Index("idx_research_runs_company_started", "company_id", text("started_at DESC")),
+        Index(
+            "idx_research_runs_source_started",
+            "source_company_record_id",
+            text("started_at DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -235,6 +240,7 @@ class Verdict(Base):
             "confidence_score >= 0 AND confidence_score <= 1",
             name="confidence_score_range",
         ),
+        Index("idx_verdicts_run_created", "research_run_id", text("created_at DESC")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -305,6 +311,11 @@ class SheetSyncLog(Base):
         ),
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
         Index("idx_sheet_sync_logs_verdict", "verdict_id"),
+        Index(
+            "idx_sheet_sync_logs_verdict_created",
+            "verdict_id",
+            text("created_at DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
+from app.core.worker_health import wait_for_worker_stop, write_worker_heartbeat
 from app.database.base import utc_now
 from app.database.session import dispose_engine, get_session_factory
 from app.models.intelligence_job import IntelligenceJob
@@ -172,6 +173,7 @@ class OutboxWorker:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
+            write_worker_heartbeat()
             try:
                 processed = await self.dispatch_batch()
             except Exception as exc:
@@ -180,15 +182,15 @@ class OutboxWorker:
                     extra={"worker_id": self._worker_id, "error": str(exc)},
                 )
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                    await wait_for_worker_stop(stop_event, 5.0)
                 except asyncio.TimeoutError:
                     continue
                 continue
             if processed == 0:
                 try:
-                    await asyncio.wait_for(
-                        stop_event.wait(),
-                        timeout=self._settings.ingestion_outbox_poll_interval_seconds,
+                    await wait_for_worker_stop(
+                        stop_event,
+                        self._settings.ingestion_outbox_poll_interval_seconds,
                     )
                 except asyncio.TimeoutError:
                     continue
