@@ -21,6 +21,10 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+class NoBatchCapacityError(Exception):
+    """Raised when only single-item providers (e.g. local 3B) are currently available."""
+
+
 @dataclass
 class ProviderQuotaState:
     name: str
@@ -28,6 +32,8 @@ class ProviderQuotaState:
     rpm_limit: int
     tpm_limit: int
     daily_limit: int
+    tier: int = 1  # 1 = fast cloud APIs, 2 = local backup (used only when tier 1 is full/down)
+    max_batch_size: int = 5
     request_times: deque[float] = field(default_factory=deque)
     token_events: deque[tuple[float, int]] = field(default_factory=deque)
     daily_requests: int = 0
@@ -36,6 +42,10 @@ class ProviderQuotaState:
     cooldown_until: float = 0.0
     breaker_threshold: int = 3
     breaker_cooldown_seconds: float = 60.0
+    success_count: int = 0
+    failure_count: int = 0
+    rate_limit_count: int = 0
+    total_latency_ms: float = 0.0
 
     def _prune(self, now: float) -> None:
         cutoff = now - 60.0
@@ -55,7 +65,15 @@ class ProviderQuotaState:
     def cooldown_remaining(self, now: float) -> float:
         return max(0.0, self.cooldown_until - now)
 
-    def can_accept(self, now: float, estimated_tokens: int) -> tuple[bool, float]:
+    def seed_daily_requests(self, count: int) -> None:
+        if count > self.daily_requests:
+            self.daily_requests = count
+
+    def can_accept(
+        self, now: float, estimated_tokens: int, *, batch_size: int = 1
+    ) -> tuple[bool, float]:
+        if batch_size > self.max_batch_size:
+            return False, 3600.0
         rem_cd = self.cooldown_remaining(now)
         if rem_cd > 0:
             return False, rem_cd
@@ -78,22 +96,27 @@ class ProviderQuotaState:
         self.daily_requests += 1
         self.total_tokens_reserved += estimated_tokens
 
-    def record_success(self) -> None:
+    def record_success(self, latency_ms: float = 0.0) -> None:
         self.consecutive_failures = 0
+        self.success_count += 1
+        self.total_latency_ms += max(0.0, latency_ms)
 
     def record_rate_limit(self, now: float, retry_after_seconds: float) -> None:
         self.consecutive_failures += 1
+        self.rate_limit_count += 1
         jitter = random.uniform(0.0, 2.0)
         self.cooldown_until = max(self.cooldown_until, now + max(1.0, retry_after_seconds) + jitter)
 
-    def record_failure(self, now: float) -> None:
+    def record_failure(self, now: float, latency_ms: float = 0.0) -> None:
         self.consecutive_failures += 1
+        self.failure_count += 1
+        self.total_latency_ms += max(0.0, latency_ms)
         if self.consecutive_failures >= self.breaker_threshold:
             self.cooldown_until = max(self.cooldown_until, now + self.breaker_cooldown_seconds)
 
 
 class QuotaAwareLLMGateway:
-    """Shared RPM/TPM/daily quota scheduler with primary/fallback routing and circuit breaker."""
+    """Tiered RPM/TPM/daily quota scheduler with round-robin cloud first, failover, and telemetry."""
 
     def __init__(
         self,
@@ -106,7 +129,7 @@ class QuotaAwareLLMGateway:
         self._providers = providers
         self._max_quota_wait_seconds = max_quota_wait_seconds
         self._lock = asyncio.Lock()
-        self._cursor = 0
+        self._tier_cursors: dict[int, int] = {}
 
     @property
     def provider_count(self) -> int:
@@ -124,14 +147,32 @@ class QuotaAwareLLMGateway:
     def provider_model(self) -> str:
         return self.primary.provider_model
 
+    def total_daily_capacity(self) -> int:
+        return sum(state.daily_limit for _, state in self._providers)
+
+    def seed_daily_counts(self, counts: dict[tuple[str, str], int]) -> None:
+        for _, state in self._providers:
+            key = (state.name, state.model)
+            if key in counts:
+                state.seed_daily_requests(counts[key])
+
     def snapshot(self) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         return {
             f"{state.name}:{state.model}": {
+                "tier": state.tier,
+                "max_batch_size": state.max_batch_size,
                 "daily_requests": state.daily_requests,
+                "daily_limit": state.daily_limit,
                 "current_rpm": state.current_rpm(now),
                 "current_tpm": state.current_tpm(now),
                 "total_tokens_reserved": state.total_tokens_reserved,
+                "success_count": state.success_count,
+                "failure_count": state.failure_count,
+                "rate_limit_count": state.rate_limit_count,
+                "avg_latency_ms": round(
+                    state.total_latency_ms / max(1, state.success_count + state.failure_count), 1
+                ),
                 "consecutive_failures": state.consecutive_failures,
                 "cooldown_remaining_s": round(state.cooldown_remaining(now), 2),
             }
@@ -139,24 +180,67 @@ class QuotaAwareLLMGateway:
         }
 
     async def _acquire_provider(
-        self, estimated_tokens: int
+        self,
+        estimated_tokens: int,
+        *,
+        batch_size: int = 1,
+        exclude_ids: Optional[set[int]] = None,
     ) -> tuple[CompanyJudge, ProviderQuotaState]:
+        excluded = exclude_ids or set()
         deadline = time.monotonic() + self._max_quota_wait_seconds
         while True:
             async with self._lock:
                 now = time.monotonic()
+                all_by_tier: dict[int, list[tuple[CompanyJudge, ProviderQuotaState]]] = {}
+                for judge, state in self._providers:
+                    all_by_tier.setdefault(state.tier, []).append((judge, state))
+
+                has_batch_eligible = any(
+                    id(j) not in excluded and st.max_batch_size >= batch_size
+                    for j, st in self._providers
+                )
+                if not has_batch_eligible:
+                    # If single-item providers remain while batch_size > 1, let caller split the batch.
+                    if batch_size > 1 and any(
+                        id(j) not in excluded for j, _ in self._providers
+                    ):
+                        raise NoBatchCapacityError(
+                            f"No untried provider supports batch_size={batch_size}"
+                        )
+                    raise RateLimitLLMError(
+                        "No eligible LLM providers remaining", retry_after_seconds=30
+                    )
+
                 shortest_wait: Optional[float] = None
-                total = len(self._providers)
-                for offset in range(total):
-                    idx = (self._cursor + offset) % total
-                    judge, state = self._providers[idx]
-                    ok, wait_s = state.can_accept(now, estimated_tokens)
-                    if ok:
-                        state.reserve(now, estimated_tokens)
-                        self._cursor = (idx + 1) % total
-                        return judge, state
-                    if shortest_wait is None or wait_s < shortest_wait:
-                        shortest_wait = wait_s
+                for tier in sorted(all_by_tier.keys()):
+                    group = all_by_tier[tier]
+                    cursor = self._tier_cursors.get(tier, 0) % len(group)
+                    for offset in range(len(group)):
+                        idx = (cursor + offset) % len(group)
+                        judge, state = group[idx]
+                        if id(judge) in excluded or state.max_batch_size < batch_size:
+                            continue
+                        ok, wait_s = state.can_accept(now, estimated_tokens, batch_size=batch_size)
+                        if ok:
+                            state.reserve(now, estimated_tokens)
+                            self._tier_cursors[tier] = (idx + 1) % len(group)
+                            return judge, state
+                        if shortest_wait is None or wait_s < shortest_wait:
+                            shortest_wait = wait_s
+
+                # If batch_size > 1 and all batch-capable providers are cooling down,
+                # allow caller to drop down to single-item local backup immediately if ready.
+                if batch_size > 1:
+                    single_ready = any(
+                        id(j) not in excluded
+                        and st.max_batch_size < batch_size
+                        and st.can_accept(now, estimated_tokens, batch_size=1)[0]
+                        for j, st in self._providers
+                    )
+                    if single_ready:
+                        raise NoBatchCapacityError(
+                            "Batch-capable cloud providers busy; falling back to single-item backup"
+                        )
 
             remaining_budget = deadline - time.monotonic()
             if shortest_wait is None or shortest_wait > remaining_budget:
@@ -178,6 +262,7 @@ class QuotaAwareLLMGateway:
         est_tokens = estimate_tokens(str(evidence_package)) + 600
         return await self._dispatch_with_fallback(
             est_tokens=est_tokens,
+            batch_size=1,
             call_fn=lambda judge: judge.evaluate(
                 company_name=company_name,
                 website=website,
@@ -195,6 +280,7 @@ class QuotaAwareLLMGateway:
         est_tokens = estimate_tokens(str(batch_items)) + (400 * max(1, len(batch_items)))
         return await self._dispatch_with_fallback(
             est_tokens=est_tokens,
+            batch_size=max(1, len(batch_items)),
             call_fn=lambda judge: judge.evaluate_batch(
                 batch_items=batch_items,
                 profile_version=profile_version,
@@ -205,41 +291,66 @@ class QuotaAwareLLMGateway:
         self,
         *,
         est_tokens: int,
+        batch_size: int = 1,
         call_fn,
     ) -> LLMCallResult:
         last_rate_limit: Optional[RateLimitLLMError] = None
+        last_error: Optional[Exception] = None
         tried: set[int] = set()
         for _ in range(len(self._providers)):
-            judge, state = await self._acquire_provider(est_tokens)
-            if id(judge) in tried:
-                raise last_rate_limit or RateLimitLLMError(
-                    "LLM provider still cooling down", retry_after_seconds=30
+            try:
+                judge, state = await self._acquire_provider(
+                    est_tokens, batch_size=batch_size, exclude_ids=tried
                 )
+            except NoBatchCapacityError:
+                raise
+            except RateLimitLLMError as exc:
+                if last_error is not None and last_rate_limit is None:
+                    raise last_error
+                raise last_rate_limit or exc
+
             tried.add(id(judge))
+            t0 = time.monotonic()
             try:
                 result = await call_fn(judge)
+                latency_ms = (time.monotonic() - t0) * 1000.0
                 async with self._lock:
-                    state.record_success()
+                    state.record_success(latency_ms)
                 return result
             except RateLimitLLMError as exc:
                 last_rate_limit = exc
                 async with self._lock:
                     state.record_rate_limit(time.monotonic(), exc.retry_after_seconds)
                 logger.warning(
-                    "LLM provider rate-limited; opening cooldown and checking fallback",
+                    "LLM provider rate-limited/unreachable; opening cooldown and checking fallback",
                     extra={
                         "provider": state.name,
                         "model": state.model,
+                        "tier": state.tier,
                         "retry_after_seconds": exc.retry_after_seconds,
                     },
                 )
                 continue
-            except AmbiguousLLMTimeoutError:
+            except (AmbiguousLLMTimeoutError, PermanentLLMError) as exc:
+                last_error = exc
+                latency_ms = (time.monotonic() - t0) * 1000.0
                 async with self._lock:
-                    state.record_failure(time.monotonic())
-                raise
-            except PermanentLLMError:
-                raise
-        raise last_rate_limit or RateLimitLLMError(
+                    state.record_failure(time.monotonic(), latency_ms)
+                logger.warning(
+                    "LLM provider error; failing over to next healthy provider if available",
+                    extra={
+                        "provider": state.name,
+                        "model": state.model,
+                        "tier": state.tier,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                if len(tried) >= len(self._providers):
+                    raise
+                continue
+
+        if last_error is not None and last_rate_limit is None:
+            raise last_error
+        raise last_rate_limit or last_error or RateLimitLLMError(
             "All LLM providers rate-limited", retry_after_seconds=30
         )

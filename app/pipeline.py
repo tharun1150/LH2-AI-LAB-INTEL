@@ -1,11 +1,13 @@
 import argparse
 import asyncio
+import hashlib
+import json
 import os
 import signal
 import socket
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
@@ -15,7 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
-from app.core.target_profile import ensure_target_profile_persisted, get_target_profile
+from app.core.target_profile import (
+    ensure_target_profile_persisted,
+    get_target_profile,
+    load_company_requirements,
+)
 from app.database.base import utc_now
 from app.database.session import dispose_engine, get_session_factory
 from app.enrich.browser import (
@@ -51,7 +57,7 @@ from app.judge import (
     parse_batch_verdicts_from_raw,
     parse_verdict_from_raw,
 )
-from app.llm_gateway import ProviderQuotaState, QuotaAwareLLMGateway
+from app.llm_gateway import NoBatchCapacityError, ProviderQuotaState, QuotaAwareLLMGateway
 from app.models.company_intelligence import (
     EvidenceRecord,
     ResearchRun,
@@ -77,15 +83,20 @@ async def default_signal_collector(
     domain_limiter: Optional[PerDomainLimiter] = None,
     adaptive_limiter: Optional[AdaptiveConcurrencyController] = None,
     browser_pool: Optional[SharedBrowserPool] = None,
+    topic_keywords: Optional[tuple[str, ...]] = None,
+    requirements_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run S1 (HTTPX+BS4), S2 (External RSS+articles), and S3 (two-level Playwright) in parallel."""
+    resolved_keywords = topic_keywords
+    if resolved_keywords is None:
+        _, _, resolved_keywords = load_company_requirements(requirements_path)
     http_task = collect_official_website_http(
         website,
         cache=cache,
         domain_limiter=domain_limiter,
         adaptive_limiter=adaptive_limiter,
     )
-    news_task = fetch_company_news(company_name)
+    news_task = fetch_company_news(company_name, topic_keywords=resolved_keywords)
     browser_task = run_browser_verification(website, pool=browser_pool, deep_if_thin=True)
 
     http_res, news_items, browser_res = await asyncio.gather(
@@ -208,6 +219,8 @@ def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
                     rpm_limit=settings.gemini_rpm_limit,
                     tpm_limit=settings.gemini_tpm_limit,
                     daily_limit=settings.intelligence_max_llm_calls_per_day,
+                    tier=1,
+                    max_batch_size=settings.intelligence_llm_batch_size,
                 ),
             )
         )
@@ -270,6 +283,8 @@ def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
                         rpm_limit=rpm,
                         tpm_limit=tpm,
                         daily_limit=daily,
+                        tier=1,
+                        max_batch_size=settings.intelligence_llm_batch_size,
                     ),
                 )
             )
@@ -297,6 +312,8 @@ def build_default_llm_gateway(settings: Settings) -> QuotaAwareLLMGateway:
                     rpm_limit=settings.local_llm_rpm_limit,
                     tpm_limit=settings.local_llm_tpm_limit,
                     daily_limit=settings.local_llm_daily_limit,
+                    tier=2,
+                    max_batch_size=1,
                 ),
             )
         )
@@ -406,6 +423,61 @@ class IntelligenceWorker:
             return None
         return job
 
+    async def _seed_gateway_daily_counts(self) -> None:
+        """Seed in-memory provider daily counters from today's persisted Neon LLM responses."""
+        if not hasattr(self._judge, "seed_daily_counts"):
+            return
+        now = utc_now()
+        day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+        seen_hashes: dict[tuple[str, str], set[str]] = {}
+        try:
+            async with self._session_factory() as session:
+                rows = (
+                    await session.execute(
+                        select(
+                            IntelligenceJob.id,
+                            IntelligenceJob.provider_name,
+                            IntelligenceJob.provider_model,
+                            IntelligenceJob.llm_raw_response,
+                        ).where(
+                            func.coalesce(
+                                IntelligenceJob.request_started_at,
+                                IntelligenceJob.result_persisted_at,
+                            )
+                            >= day_start,
+                            IntelligenceJob.provider_name.is_not(None),
+                            IntelligenceJob.provider_name != "deterministic",
+                        )
+                    )
+                ).all()
+            for jid, prov, model, raw_resp in rows:
+                if not prov or not model:
+                    continue
+                key = (prov, model)
+                if raw_resp is not None:
+                    sig = hashlib.sha256(
+                        json.dumps(raw_resp, sort_keys=True, default=str).encode("utf-8")
+                    ).hexdigest()
+                else:
+                    sig = f"job:{jid}"
+                seen_hashes.setdefault(key, set()).add(sig)
+            counts = {k: len(v) for k, v in seen_hashes.items()}
+            if counts:
+                self._judge.seed_daily_counts(counts)
+        except Exception as exc:
+            logger.warning(
+                "Could not seed gateway daily counts from DB; continuing with fresh counters",
+                extra={"error": str(exc)},
+            )
+
+    def _effective_global_daily_cap(self) -> int:
+        if hasattr(self._judge, "total_daily_capacity"):
+            return max(
+                self._settings.intelligence_max_llm_calls_per_day,
+                int(self._judge.total_daily_capacity()),
+            )
+        return self._settings.intelligence_max_llm_calls_per_day
+
     async def _within_cost_budget(
         self, session: AsyncSession, company_id: uuid.UUID
     ) -> tuple[bool, str]:
@@ -418,8 +490,9 @@ class IntelligenceWorker:
                 )
             )
         ).scalar_one()
-        if global_calls >= self._settings.intelligence_max_llm_calls_per_day:
-            return False, f"Global daily LLM limit reached ({global_calls})"
+        global_cap = self._effective_global_daily_cap()
+        if global_calls >= global_cap:
+            return False, f"Global daily LLM limit reached ({global_calls}/{global_cap})"
 
         company_calls = (
             await session.execute(
@@ -1374,6 +1447,7 @@ class IntelligenceWorker:
         max_seconds: Optional[float] = None,
     ) -> list[JobExecutionOutcome]:
         """Run safe checkpoint waves (default 25 jobs/wave) sharing one browser pool & cache."""
+        await self._seed_gateway_daily_counts()
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         wave_size = max(1, min(self._settings.intelligence_wave_size, max_jobs))
         cache = DomainCache(ttl_seconds=float(self._settings.intelligence_domain_cache_ttl_seconds))
@@ -1520,6 +1594,8 @@ class IntelligenceWorker:
                             domain_limiter=domain_limiter,
                             adaptive_limiter=adaptive_limiter,
                             browser_pool=browser_pool,
+                            topic_keywords=ctx["profile"].custom_keywords,
+                            requirements_path=self._settings.company_requirements_path,
                         )
                     else:
                         snap = await self._evidence_fetcher(ctx["company_name"], ctx["website"])
@@ -1721,86 +1797,145 @@ class IntelligenceWorker:
                 eligible.append(ctx)
 
         batch_size = max(1, self._settings.intelligence_llm_batch_size)
-        rate_limited = False
-        for start in range(0, len(eligible), batch_size):
-            chunk = eligible[start : start + batch_size]
-            if rate_limited or (deadline is not None and time.monotonic() >= deadline):
-                for ctx in chunk:
-                    await self._requeue_job(
-                        ctx["job_id"],
-                        ctx["claim_generation"],
-                        error="Deferred due to rate limit or batch deadline",
-                        delay_seconds=30,
-                        research_run_id=ctx["research_run_id"],
-                        has_evidence=True,
-                    )
-                continue
+        chunks = [eligible[start : start + batch_size] for start in range(0, len(eligible), batch_size)]
+        llm_sem = asyncio.Semaphore(max(1, self._settings.intelligence_llm_max_concurrency))
+        rate_limited_event = asyncio.Event()
+        outcome_by_job_id: dict[uuid.UUID, JobExecutionOutcome] = {
+            o.job_id: o for o in outcomes
+        }
 
-            # Check per-company / global daily budget before sending chunk.
-            budget_ok_chunk: list[dict[str, Any]] = []
-            async with self._session_factory() as session:
-                async with session.begin():
+        async def _process_chunk(chunk: list[dict[str, Any]]) -> None:
+            async with llm_sem:
+                if rate_limited_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
                     for ctx in chunk:
-                        ok, reason = await self._within_cost_budget(session, ctx["company_id"])
-                        if not ok:
-                            job = await self._owns_job(session, ctx["job_id"], ctx["claim_generation"])
-                            if job is not None:
-                                job.execution_stage = "evidence_collected"
-                                job.status = "pending"
-                                job.available_at = utc_now() + timedelta(hours=1)
-                                job.last_error = reason
-                                job.locked_by = None
-                                job.lease_expires_at = None
-                            outcomes.append(
-                                JobExecutionOutcome(
+                        await self._requeue_job(
+                            ctx["job_id"],
+                            ctx["claim_generation"],
+                            error="Deferred due to rate limit or batch deadline",
+                            delay_seconds=30,
+                            research_run_id=ctx["research_run_id"],
+                            has_evidence=True,
+                        )
+                    return
+
+                budget_ok_chunk: list[dict[str, Any]] = []
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        for ctx in chunk:
+                            ok, reason = await self._within_cost_budget(session, ctx["company_id"])
+                            if not ok:
+                                job = await self._owns_job(session, ctx["job_id"], ctx["claim_generation"])
+                                if job is not None:
+                                    job.execution_stage = "evidence_collected"
+                                    job.status = "pending"
+                                    job.available_at = utc_now() + timedelta(hours=1)
+                                    job.last_error = reason
+                                    job.locked_by = None
+                                    job.lease_expires_at = None
+                                out = JobExecutionOutcome(
                                     job_id=ctx["job_id"],
                                     source_row_id=ctx["source_row_id"],
                                     status="skipped_budget",
                                     error=reason,
                                     research_run_id=ctx["research_run_id"],
                                 )
-                            )
-                        else:
-                            budget_ok_chunk.append(ctx)
+                                outcomes.append(out)
+                                outcome_by_job_id[out.job_id] = out
+                            else:
+                                budget_ok_chunk.append(ctx)
 
-            if not budget_ok_chunk:
-                continue
+                if not budget_ok_chunk:
+                    return
 
-            valid_verdicts: dict[str, tuple[CompanyVerdict, str, str, dict[str, Any]]] = {}
-            missing_ctxs: list[dict[str, Any]] = []
-            if len(budget_ok_chunk) > 1 and hasattr(self._judge, "evaluate_batch"):
-                try:
-                    batch_items = [
-                        {
-                            "company_id": c["source_row_id"],
-                            "company_name": c["company_name"],
-                            "website": c["website"],
-                            "evidence_package": c["evidence_package"],
-                        }
-                        for c in budget_ok_chunk
-                    ]
-                    batch_res = await self._judge.evaluate_batch(
-                        batch_items=batch_items,
-                        profile_version=budget_ok_chunk[0]["profile_version"],
-                    )
-                    parsed_map, missing_ids = parse_batch_verdicts_from_raw(
-                        batch_res.raw_response,
-                        [c["source_row_id"] for c in budget_ok_chunk],
-                    )
-                    for c in budget_ok_chunk:
-                        sid_key = c["source_row_id"]
-                        if sid_key in parsed_map:
-                            valid_verdicts[sid_key] = (
-                                parsed_map[sid_key],
-                                batch_res.provider_name,
-                                batch_res.provider_model,
-                                batch_res.raw_response,
+                valid_verdicts: dict[str, tuple[CompanyVerdict, str, str, dict[str, Any]]] = {}
+                missing_ctxs: list[dict[str, Any]] = []
+                if len(budget_ok_chunk) > 1 and hasattr(self._judge, "evaluate_batch"):
+                    try:
+                        batch_items = [
+                            {
+                                "company_id": c["source_row_id"],
+                                "company_name": c["company_name"],
+                                "website": c["website"],
+                                "evidence_package": c["evidence_package"],
+                            }
+                            for c in budget_ok_chunk
+                        ]
+                        batch_res = await self._judge.evaluate_batch(
+                            batch_items=batch_items,
+                            profile_version=budget_ok_chunk[0]["profile_version"],
+                        )
+                        parsed_map, _ = parse_batch_verdicts_from_raw(
+                            batch_res.raw_response,
+                            [c["source_row_id"] for c in budget_ok_chunk],
+                        )
+                        for c in budget_ok_chunk:
+                            sid_key = c["source_row_id"]
+                            if sid_key in parsed_map:
+                                valid_verdicts[sid_key] = (
+                                    parsed_map[sid_key],
+                                    batch_res.provider_name,
+                                    batch_res.provider_model,
+                                    batch_res.raw_response,
+                                )
+                            else:
+                                missing_ctxs.append(c)
+                    except NoBatchCapacityError:
+                        # Only single-item providers (e.g. local 3B backup) are ready; evaluate individually.
+                        missing_ctxs = list(budget_ok_chunk)
+                    except RateLimitLLMError as exc:
+                        rate_limited_event.set()
+                        for c in budget_ok_chunk:
+                            await self._requeue_job(
+                                c["job_id"],
+                                c["claim_generation"],
+                                error=str(exc),
+                                delay_seconds=exc.retry_after_seconds,
+                                research_run_id=c["research_run_id"],
+                                has_evidence=True,
                             )
-                        else:
-                            missing_ctxs.append(c)
-                except RateLimitLLMError as exc:
-                    rate_limited = True
-                    for c in budget_ok_chunk:
+                            out = JobExecutionOutcome(
+                                job_id=c["job_id"],
+                                source_row_id=c["source_row_id"],
+                                status="rate_limited",
+                                error=str(exc),
+                                research_run_id=c["research_run_id"],
+                            )
+                            outcomes.append(out)
+                            outcome_by_job_id[out.job_id] = out
+                        return
+                    except Exception:
+                        missing_ctxs = list(budget_ok_chunk)
+                else:
+                    missing_ctxs = list(budget_ok_chunk)
+
+                # Retry ONLY missing/invalid companies individually.
+                for c in missing_ctxs:
+                    if rate_limited_event.is_set():
+                        await self._requeue_job(
+                            c["job_id"],
+                            c["claim_generation"],
+                            error="Deferred due to rate limit across all LLM providers",
+                            delay_seconds=30,
+                            research_run_id=c["research_run_id"],
+                            has_evidence=True,
+                        )
+                        continue
+                    try:
+                        res = await self._judge.evaluate(
+                            company_name=c["company_name"],
+                            website=c["website"],
+                            evidence_package=c["evidence_package"],
+                            profile_version=c["profile_version"],
+                        )
+                        v = parse_verdict_from_raw(res.raw_response)
+                        valid_verdicts[c["source_row_id"]] = (
+                            v,
+                            res.provider_name,
+                            res.provider_model,
+                            res.raw_response,
+                        )
+                    except RateLimitLLMError as exc:
+                        rate_limited_event.set()
                         await self._requeue_job(
                             c["job_id"],
                             c["claim_generation"],
@@ -1809,120 +1944,78 @@ class IntelligenceWorker:
                             research_run_id=c["research_run_id"],
                             has_evidence=True,
                         )
-                        outcomes.append(
-                            JobExecutionOutcome(
-                                job_id=c["job_id"],
-                                source_row_id=c["source_row_id"],
-                                status="rate_limited",
-                                error=str(exc),
-                                research_run_id=c["research_run_id"],
-                            )
-                        )
-                    continue
-                except Exception:
-                    missing_ctxs = list(budget_ok_chunk)
-            else:
-                missing_ctxs = list(budget_ok_chunk)
-
-            # Retry ONLY missing/invalid companies individually.
-            for c in missing_ctxs:
-                try:
-                    res = await self._judge.evaluate(
-                        company_name=c["company_name"],
-                        website=c["website"],
-                        evidence_package=c["evidence_package"],
-                        profile_version=c["profile_version"],
-                    )
-                    v = parse_verdict_from_raw(res.raw_response)
-                    valid_verdicts[c["source_row_id"]] = (
-                        v,
-                        res.provider_name,
-                        res.provider_model,
-                        res.raw_response,
-                    )
-                except RateLimitLLMError as exc:
-                    rate_limited = True
-                    await self._requeue_job(
-                        c["job_id"],
-                        c["claim_generation"],
-                        error=str(exc),
-                        delay_seconds=exc.retry_after_seconds,
-                        research_run_id=c["research_run_id"],
-                        has_evidence=True,
-                    )
-                    outcomes.append(
-                        JobExecutionOutcome(
+                        out = JobExecutionOutcome(
                             job_id=c["job_id"],
                             source_row_id=c["source_row_id"],
                             status="rate_limited",
                             error=str(exc),
                             research_run_id=c["research_run_id"],
                         )
-                    )
-                except Exception as exc:
-                    async with self._session_factory() as session:
-                        async with session.begin():
-                            job = await self._owns_job(session, c["job_id"], c["claim_generation"])
-                            if job is not None:
-                                job.status = "failed"
-                                job.last_error = str(exc)[:4000]
-                                job.locked_by = None
-                                job.lease_expires_at = None
-                    outcomes.append(
-                        JobExecutionOutcome(
+                        outcomes.append(out)
+                        outcome_by_job_id[out.job_id] = out
+                    except Exception as exc:
+                        async with self._session_factory() as session:
+                            async with session.begin():
+                                job = await self._owns_job(session, c["job_id"], c["claim_generation"])
+                                if job is not None:
+                                    job.status = "failed"
+                                    job.last_error = str(exc)[:4000]
+                                    job.locked_by = None
+                                    job.lease_expires_at = None
+                        out = JobExecutionOutcome(
                             job_id=c["job_id"],
                             source_row_id=c["source_row_id"],
                             status="failed",
                             error=str(exc),
                             research_run_id=c["research_run_id"],
                         )
-                    )
+                        outcomes.append(out)
+                        outcome_by_job_id[out.job_id] = out
 
-            for c in budget_ok_chunk:
-                if c["source_row_id"] not in valid_verdicts:
-                    continue
-                v, prov, model_name, raw_resp = valid_verdicts[c["source_row_id"]]
-                try:
-                    dec = compute_backend_verdict(
-                        verdict=v,
-                        profile=c["profile"],
-                        valid_evidence_ids=set(c["ev_ref_to_db"].keys()),
-                        browser_verified=c["quality_report"].browser_verified,
-                        has_conflicts=c["quality_report"].has_conflicts,
-                    )
-                except Exception as exc:
-                    async with self._session_factory() as session:
-                        async with session.begin():
-                            job = await self._owns_job(session, c["job_id"], c["claim_generation"])
-                            if job is not None:
-                                job.status = "failed"
-                                job.last_error = f"Verdict validation failed: {exc}"[:4000]
-                                job.locked_by = None
-                                job.lease_expires_at = None
-                    outcomes.append(
-                        JobExecutionOutcome(
+                for c in budget_ok_chunk:
+                    if c["source_row_id"] not in valid_verdicts:
+                        continue
+                    v, prov, model_name, raw_resp = valid_verdicts[c["source_row_id"]]
+                    try:
+                        dec = compute_backend_verdict(
+                            verdict=v,
+                            profile=c["profile"],
+                            valid_evidence_ids=set(c["ev_ref_to_db"].keys()),
+                            browser_verified=c["quality_report"].browser_verified,
+                            has_conflicts=c["quality_report"].has_conflicts,
+                        )
+                    except Exception as exc:
+                        async with self._session_factory() as session:
+                            async with session.begin():
+                                job = await self._owns_job(session, c["job_id"], c["claim_generation"])
+                                if job is not None:
+                                    job.status = "failed"
+                                    job.last_error = f"Verdict validation failed: {exc}"[:4000]
+                                    job.locked_by = None
+                                    job.lease_expires_at = None
+                        out = JobExecutionOutcome(
                             job_id=c["job_id"],
                             source_row_id=c["source_row_id"],
                             status="failed",
                             error=f"Verdict validation failed: {exc}",
                             research_run_id=c["research_run_id"],
                         )
-                    )
-                    continue
+                        outcomes.append(out)
+                        outcome_by_job_id[out.job_id] = out
+                        continue
 
-                vid, sid, rvals, skipped_stale = await self._persist_verdict_only(
-                    ctx=c,
-                    verdict=v,
-                    decision=dec,
-                    llm_provider=prov,
-                    llm_model=model_name,
-                    raw_response=raw_resp,
-                )
-                if vid is not None:
-                    if not skipped_stale and sid and rvals is not None:
-                        sheet_queue.append((c, vid, sid, rvals))
-                    outcomes.append(
-                        JobExecutionOutcome(
+                    vid, sid, rvals, skipped_stale = await self._persist_verdict_only(
+                        ctx=c,
+                        verdict=v,
+                        decision=dec,
+                        llm_provider=prov,
+                        llm_model=model_name,
+                        raw_response=raw_resp,
+                    )
+                    if vid is not None:
+                        if not skipped_stale and sid and rvals is not None:
+                            sheet_queue.append((c, vid, sid, rvals))
+                        out = JobExecutionOutcome(
                             job_id=c["job_id"],
                             source_row_id=c["source_row_id"],
                             status="completed",
@@ -1930,9 +2023,13 @@ class IntelligenceWorker:
                             research_run_id=c["research_run_id"],
                             verdict_id=vid,
                         )
-                    )
+                        outcomes.append(out)
+                        outcome_by_job_id[out.job_id] = out
 
-        # Bulk Google Sheets Results write-back grouped by spreadsheet_id.
+        if chunks:
+            await asyncio.gather(*(_process_chunk(ch) for ch in chunks))
+
+        # Bulk Google Sheets Results write-back grouped by spreadsheet_id (with 1 inline retry).
         if sheet_queue and self._sheet_writer is not None:
             by_sheet: dict[str, list[tuple[dict[str, Any], uuid.UUID, list[Any]]]] = {}
             for ctx, vid, sid, rvals in sheet_queue:
@@ -1940,24 +2037,33 @@ class IntelligenceWorker:
             for sid, group in by_sheet.items():
                 sync_status = "synced"
                 sync_err: Optional[str] = None
-                try:
-                    if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
-                        await self._sheet_writer.batch_upsert_verdicts(
-                            spreadsheet_id=sid,
-                            worksheet_name=self._settings.intelligence_writeback_worksheet,
-                            entries=[(ctx["source_row_id"], rvals) for ctx, _, rvals in group],
-                        )
-                    else:
-                        for ctx, _, rvals in group:
-                            await self._sheet_writer.upsert_verdict(
+                attempts = 0
+                for attempt in range(2):
+                    attempts = attempt + 1
+                    try:
+                        if hasattr(self._sheet_writer, "batch_upsert_verdicts"):
+                            await self._sheet_writer.batch_upsert_verdicts(
                                 spreadsheet_id=sid,
                                 worksheet_name=self._settings.intelligence_writeback_worksheet,
-                                source_row_id=ctx["source_row_id"],
-                                row_values=rvals,
+                                entries=[(ctx["source_row_id"], rvals) for ctx, _, rvals in group],
                             )
-                except Exception as exc:
-                    sync_status = "failed"
-                    sync_err = str(exc)[:4000]
+                        else:
+                            for ctx, _, rvals in group:
+                                await self._sheet_writer.upsert_verdict(
+                                    spreadsheet_id=sid,
+                                    worksheet_name=self._settings.intelligence_writeback_worksheet,
+                                    source_row_id=ctx["source_row_id"],
+                                    row_values=rvals,
+                                )
+                        sync_status = "synced"
+                        sync_err = None
+                        break
+                    except Exception as exc:
+                        sync_status = "failed"
+                        sync_err = str(exc)[:4000]
+                        if attempt == 0:
+                            await asyncio.sleep(1.5)
+                final_wb_status = "written" if sync_status == "synced" else "failed"
                 async with self._session_factory() as session:
                     async with session.begin():
                         for ctx, vid, _ in group:
@@ -1967,7 +2073,7 @@ class IntelligenceWorker:
                                     verdict_id=vid,
                                     source_company_record_id=ctx["source_record_id"],
                                     status=sync_status,
-                                    attempt_count=1,
+                                    attempt_count=attempts,
                                     last_error=sync_err,
                                     synced_at=utc_now() if sync_status == "synced" else None,
                                     created_at=utc_now(),
@@ -1977,20 +2083,32 @@ class IntelligenceWorker:
                                 update(IntelligenceJob)
                                 .where(IntelligenceJob.id == ctx["job_id"])
                                 .values(
-                                    sheet_writeback_status="written" if sync_status == "synced" else "failed",
+                                    sheet_writeback_status=final_wb_status,
                                     sheet_written_at=utc_now() if sync_status == "synced" else None,
                                 )
                             )
+                synced_job_ids = {ctx["job_id"] for ctx, _, _ in group}
+                for idx, existing in enumerate(outcomes):
+                    if existing.job_id in synced_job_ids:
+                        updated = replace(existing, sheet_writeback_status=final_wb_status)
+                        outcomes[idx] = updated
+                        outcome_by_job_id[existing.job_id] = updated
 
+        gateway_snapshot = (
+            self._judge.snapshot() if hasattr(self._judge, "snapshot") else {}
+        )
         logger.info(
             "Optimized batch completed",
             extra={
                 "claimed": len(claimed),
                 "completed": sum(1 for o in outcomes if o.status == "completed"),
+                "failed": sum(1 for o in outcomes if o.status == "failed"),
+                "rate_limited": sum(1 for o in outcomes if o.status == "rate_limited"),
                 "cache_hits": cache.hits,
                 "cache_misses": cache.misses,
                 "adaptive_http_limit": adaptive_limiter.current_limit,
                 "sheet_synced_count": len(sheet_queue),
+                "llm_gateway_snapshot": gateway_snapshot,
             },
         )
         return outcomes

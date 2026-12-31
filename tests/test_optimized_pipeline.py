@@ -502,3 +502,122 @@ async def test_local_ollama_provider_optional_and_connect_error_fails_over(monke
     )
     assert res.provider_name == "gemini"
     assert failover_gw.snapshot()["ollama:qwen2.5:3b"]["cooldown_remaining_s"] > 0
+
+
+@pytest.mark.asyncio
+async def test_tiered_gateway_cloud_first_timeout_failover_and_batch_split() -> None:
+    from app.judge import AmbiguousLLMTimeoutError, PermanentLLMError
+    from app.llm_gateway import NoBatchCapacityError
+
+    calls: list[str] = []
+
+    class _MockJudge:
+        def __init__(self, name: str, model: str, err: Exception | None = None) -> None:
+            self.provider_name = name
+            self.provider_model = model
+            self._err = err
+
+        async def evaluate(self, **kwargs):
+            calls.append(f"{self.provider_name}:single")
+            if self._err is not None:
+                raise self._err
+            return LLMCallResult(
+                provider_name=self.provider_name,
+                provider_model=self.provider_model,
+                provider_request_id="ok-1",
+                raw_response={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            )
+
+        async def evaluate_batch(self, **kwargs):
+            calls.append(f"{self.provider_name}:batch")
+            if self._err is not None:
+                raise self._err
+            return LLMCallResult(
+                provider_name=self.provider_name,
+                provider_model=self.provider_model,
+                provider_request_id="ok-b",
+                raw_response={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            )
+
+    # 1. Cloud tier 1 round-robins and never touches local tier 2 while healthy.
+    cloud1 = _MockJudge("gemini", "g1")
+    cloud2 = _MockJudge("groq", "q1")
+    local1 = _MockJudge("ollama", "qwen2.5:3b")
+    gw = QuotaAwareLLMGateway(
+        [
+            (cloud1, ProviderQuotaState("gemini", "g1", 10, 100000, 100, tier=1, max_batch_size=5)),
+            (cloud2, ProviderQuotaState("groq", "q1", 10, 100000, 1000, tier=1, max_batch_size=5)),
+            (local1, ProviderQuotaState("ollama", "qwen2.5:3b", 30, 100000, 5000, tier=2, max_batch_size=1)),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    assert gw.total_daily_capacity() == 6100
+    gw.seed_daily_counts({("gemini", "g1"): 7})
+    assert gw.snapshot()["gemini:g1"]["daily_requests"] == 7
+
+    for _ in range(3):
+        await gw.evaluate_batch(batch_items=[{"company_id": "1"}, {"company_id": "2"}], profile_version=1)
+    assert calls == ["gemini:batch", "groq:batch", "gemini:batch"]
+    assert gw.snapshot()["gemini:g1"]["success_count"] == 2
+    assert gw.snapshot()["ollama:qwen2.5:3b"]["success_count"] == 0
+
+    # 2. Timeout and PermanentLLMError fail over to the next healthy provider.
+    calls.clear()
+    timeout_gw = QuotaAwareLLMGateway(
+        [
+            (_MockJudge("gemini", "g1", AmbiguousLLMTimeoutError("slow")), ProviderQuotaState("gemini", "g1", 10, 100000, 100, tier=1)),
+            (_MockJudge("groq", "q1", PermanentLLMError("bad json mode")), ProviderQuotaState("groq", "q1", 10, 100000, 100, tier=1)),
+            (_MockJudge("openrouter", "o1"), ProviderQuotaState("openrouter", "o1", 10, 100000, 100, tier=1)),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    res = await timeout_gw.evaluate(company_name="A", website="https://a.ai", evidence_package={}, profile_version=1)
+    assert res.provider_name == "openrouter"
+    assert timeout_gw.snapshot()["gemini:g1"]["failure_count"] == 1
+    assert timeout_gw.snapshot()["groq:q1"]["failure_count"] == 1
+
+    # 3. Single-provider gateway still raises PermanentLLMError cleanly.
+    solo_gw = QuotaAwareLLMGateway(
+        [(_MockJudge("gemini", "g1", PermanentLLMError("bad key")), ProviderQuotaState("gemini", "g1", 10, 100000, 100))],
+        max_quota_wait_seconds=0.1,
+    )
+    with pytest.raises(PermanentLLMError):
+        await solo_gw.evaluate(company_name="A", website="https://a.ai", evidence_package={}, profile_version=1)
+
+    # 4. When cloud is rate-limited and only local max_batch_size=1 is ready, raise NoBatchCapacityError
+    #    so worker splits into single-item evaluate() calls handled by Ollama.
+    split_gw = QuotaAwareLLMGateway(
+        [
+            (_MockJudge("gemini", "g1", RateLimitLLMError("429", retry_after_seconds=60)), ProviderQuotaState("gemini", "g1", 10, 100000, 100, tier=1, max_batch_size=5)),
+            (_MockJudge("ollama", "qwen2.5:3b"), ProviderQuotaState("ollama", "qwen2.5:3b", 30, 100000, 5000, tier=2, max_batch_size=1)),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    with pytest.raises(NoBatchCapacityError):
+        await split_gw.evaluate_batch(batch_items=[{"company_id": "1"}, {"company_id": "2"}], profile_version=1)
+    single_res = await split_gw.evaluate(company_name="A", website="https://a.ai", evidence_package={}, profile_version=1)
+    assert single_res.provider_name == "ollama"
+
+
+def test_dynamic_news_queries_and_local_tier_assignment() -> None:
+    from app.enrich.news import build_news_queries
+    from app.pipeline import build_default_llm_gateway
+
+    assert build_news_queries("Acme Corp", ("enterprise", "fintech", "cloud")) == [
+        '"Acme Corp" (enterprise OR fintech)',
+        '"Acme Corp"',
+    ]
+    assert build_news_queries("Acme Corp", ()) == ['"Acme Corp"']
+
+    s = Settings(
+        _env_file=None,
+        gemini_api_key="g-key",
+        groq_api_key="q-key",
+        local_llm_enabled=True,
+    )
+    snap = build_default_llm_gateway(s).snapshot()
+    assert snap["gemini:gemini-3.1-flash-lite"]["tier"] == 1
+    assert snap["gemini:gemini-3.1-flash-lite"]["max_batch_size"] == 5
+    assert snap["groq:openai/gpt-oss-120b"]["tier"] == 1
+    assert snap["ollama:qwen2.5:3b"]["tier"] == 2
+    assert snap["ollama:qwen2.5:3b"]["max_batch_size"] == 1

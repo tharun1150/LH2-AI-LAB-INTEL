@@ -69,29 +69,50 @@ async def _fetch_article_excerpt(
         return url, ""
 
 
+def build_news_queries(
+    company_name: str,
+    topic_keywords: Optional[tuple[str, ...]] = None,
+) -> list[str]:
+    """Build topic-focused RSS query from requirements, with a broad company-only fallback."""
+    queries: list[str] = []
+    if topic_keywords:
+        top = [kw.strip() for kw in topic_keywords if kw and kw.strip()][:2]
+        if len(top) == 2:
+            queries.append(f'"{company_name}" ({top[0]} OR {top[1]})')
+        elif len(top) == 1:
+            queries.append(f'"{company_name}" {top[0]}')
+    queries.append(f'"{company_name}"')
+    return queries
+
+
 async def fetch_company_news(
     company_name: str,
     *,
     max_items: int = 5,
     timeout_seconds: float = 12.0,
     fetch_articles: bool = True,
+    topic_keywords: Optional[tuple[str, ...]] = None,
 ) -> list[NewsItem]:
-    """Signal S2: Discover public news via RSS and attempt underlying article retrieval."""
-    query = quote_plus(f'"{company_name}" AI')
-    rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
-
+    """Signal S2: Discover public news via RSS using requirements keywords + broad fallback."""
     try:
         async with httpx.AsyncClient(
             follow_redirects=True,
             timeout=timeout_seconds,
             headers={"User-Agent": "LH2-AI-Lab-Intel/1.0"},
         ) as client:
-            resp = await client.get(rss_url)
-            resp.raise_for_status()
-            root = ET.fromstring(resp.text)
+            raw_elems: list[ET.Element] = []
+            for raw_query in build_news_queries(company_name, topic_keywords):
+                query = quote_plus(raw_query)
+                rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
+                resp = await client.get(rss_url)
+                resp.raise_for_status()
+                root = ET.fromstring(resp.text)
+                raw_elems = root.findall("./channel/item")[:max_items]
+                if raw_elems:
+                    break
 
             items: list[NewsItem] = []
-            for elem in root.findall("./channel/item")[:max_items]:
+            for elem in raw_elems:
                 title = (elem.findtext("title") or "").strip()
                 link = (elem.findtext("link") or "").strip()
                 pub_date = (elem.findtext("pubDate") or "").strip()
