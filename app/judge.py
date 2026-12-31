@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Protocol, Union
@@ -12,6 +13,14 @@ PROMPT_VERSION = "v3.0"
 
 class AmbiguousLLMTimeoutError(Exception):
     """Raised when an external LLM call times out after dispatch (billing/result unknown)."""
+
+
+class RateLimitLLMError(Exception):
+    """Raised when an external LLM call is cleanly rate-limited (HTTP 429) and retryable."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class PermanentLLMError(Exception):
@@ -247,11 +256,23 @@ class GeminiJudge:
         model: str = "gemini-2.5-flash",
         timeout_seconds: int = 60,
         max_evidence_chars: int = 16000,
+        max_inline_rate_limit_wait_seconds: int = 15,
     ) -> None:
         self._api_key = api_key
         self.provider_model = model
         self._timeout_seconds = timeout_seconds
         self._max_evidence_chars = max_evidence_chars
+        self._max_inline_rate_limit_wait_seconds = max_inline_rate_limit_wait_seconds
+
+    @staticmethod
+    def _parse_retry_after(raw: Optional[str], default: int = 60) -> int:
+        if not raw:
+            return default
+        try:
+            parsed = int(float(raw.strip()))
+            return max(5, min(parsed, 300))
+        except ValueError:
+            return default
 
     async def evaluate(
         self,
@@ -282,16 +303,30 @@ class GeminiJudge:
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-                resp = await client.post(
-                    url,
-                    params={"key": self._api_key},
-                    json=body,
-                )
-        except httpx.TimeoutException as exc:
-            raise AmbiguousLLMTimeoutError(f"Gemini request timed out: {exc}") from exc
+        resp: Optional[httpx.Response] = None
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+                    resp = await client.post(
+                        url,
+                        params={"key": self._api_key},
+                        json=body,
+                    )
+            except httpx.TimeoutException as exc:
+                raise AmbiguousLLMTimeoutError(f"Gemini request timed out: {exc}") from exc
 
+            if resp.status_code == 429:
+                retry_after = self._parse_retry_after(resp.headers.get("retry-after"), default=30)
+                if attempt == 0 and retry_after <= self._max_inline_rate_limit_wait_seconds:
+                    await asyncio.sleep(retry_after)
+                    continue
+                raise RateLimitLLMError(
+                    f"Gemini rate-limited request HTTP 429: {resp.text[:250]}",
+                    retry_after_seconds=retry_after,
+                )
+            break
+
+        assert resp is not None
         if resp.status_code >= 500:
             raise AmbiguousLLMTimeoutError(
                 f"Gemini returned ambiguous server error HTTP {resp.status_code}"

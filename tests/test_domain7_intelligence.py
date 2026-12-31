@@ -26,7 +26,9 @@ from app.integrations.google_sheets.revision import parse_drive_version
 from app.integrations.google_sheets.snapshot_reader import RawSnapshot, parse_sheet_values
 from app.integrations.google_sheets.writer import RESULTS_HEADERS, build_results_row
 from app.judge import (
+    GeminiJudge,
     LLMCallResult,
+    RateLimitLLMError,
     compute_backend_verdict,
     parse_verdict_from_raw,
 )
@@ -693,3 +695,109 @@ async def test_on_demand_pipeline_run_endpoint_requires_key_and_executes(db_fact
             assert payload["research_skipped_reason"] is None
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_gemini_judge_429_raises_rate_limit_error(monkeypatch) -> None:
+    async def _mock_post(self, url, params=None, json=None):
+        return httpx.Response(
+            status_code=429,
+            headers={"Retry-After": "45"},
+            text='{"error":{"message":"Quota exceeded"}}',
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _mock_post)
+    judge = GeminiJudge(api_key="test-key", max_inline_rate_limit_wait_seconds=0)
+    with pytest.raises(RateLimitLLMError) as exc_info:
+        await judge.evaluate(
+            company_name="OpenAI",
+            website="https://openai.com",
+            evidence_package={"evidence": []},
+            profile_version=1,
+        )
+    assert exc_info.value.retry_after_seconds == 45
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_rate_limit_reschedules_job_preserving_evidence(db_factory) -> None:
+    settings = Settings(_env_file=None, database_url=TEST_DATABASE_URL, ingestion_debounce_seconds=0)
+    async with db_factory() as session:
+        async with session.begin():
+            src = DataSource(
+                name="LH2 Sheet",
+                provider="google_sheets",
+                spreadsheet_id=f"sheet-{uuid.uuid4()}",
+                worksheet_name="Sheet1",
+                range_config={"range": "A:E"},
+                status="active",
+            )
+            session.add(src)
+            await session.flush()
+            source_id = src.id
+            await RunRepository().enqueue_request(session, source_id=source_id, trigger_type="manual", debounce_seconds=0)
+
+    sheet = [
+        ["Company ID", "Company", "Website", "Description", "Notes"],
+        ["LH2-001", "OpenAI", "openai.com", "Frontier AI", ""],
+        ["LH2-002", "Anthropic", "anthropic.com", "AI safety", ""],
+    ]
+    await ReconciliationWorker(
+        db_factory, worker_id="w-rl", snapshot_reader=_FakeSnapshotReader(sheet, revision="1|t1|"), settings=settings
+    ).drain()
+    assert await OutboxWorker(db_factory, worker_id="ob-rl", settings=settings).drain() == 2
+
+    class _RateLimitingJudge:
+        provider_name = "gemini"
+        provider_model = "fake-model"
+
+        async def evaluate(self, **kwargs):
+            raise RateLimitLLMError("HTTP 429 rate limited", retry_after_seconds=45)
+
+    async def _signals(name: str, url: str) -> dict[str, Any]:
+        return {
+            "http": {
+                "status": "completed",
+                "pages": [
+                    {
+                        "final_url": url,
+                        "canonical_url": url,
+                        "page_title": f"{name}",
+                        "text_excerpt": f"{name} artificial intelligence enterprise platform api research.",
+                        "source_type": "official_website",
+                        "collection_method": "httpx",
+                    }
+                ],
+            },
+            "browser": {
+                "status": "completed",
+                "collection_method": "playwright",
+                "final_url": url,
+                "title": name,
+                "text_excerpt": f"{name} rendered enterprise AI documentation.",
+            },
+            "news": [],
+            "news_meta": {"status": "completed", "error": None},
+        }
+
+    outcomes = await IntelligenceWorker(
+        db_factory,
+        worker_id="intel-rl",
+        settings=settings,
+        judge=_RateLimitingJudge(),
+        evidence_fetcher=_signals,
+    ).run_batch(max_jobs=10)
+
+    # Must stop draining immediately on rate limit without burning remaining jobs' attempts.
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "rate_limited"
+
+    async with db_factory() as session:
+        jobs = list((await session.execute(select(IntelligenceJob).order_by(IntelligenceJob.created_at.asc()))).scalars().all())
+        limited = [j for j in jobs if j.attempt_count == 1][0]
+        untouched = [j for j in jobs if j.attempt_count == 0][0]
+        assert limited.status == "pending"
+        assert limited.execution_stage == "evidence_collected"
+        assert limited.evidence_snapshot is not None
+        assert limited.available_at > utc_now()
+        assert untouched.status == "pending"

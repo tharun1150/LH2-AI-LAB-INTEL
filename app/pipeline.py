@@ -36,6 +36,7 @@ from app.judge import (
     FinalVerdictDecision,
     GeminiJudge,
     PermanentLLMError,
+    RateLimitLLMError,
     compute_backend_verdict,
     parse_verdict_from_raw,
 )
@@ -575,6 +576,31 @@ class IntelligenceWorker:
                     error=str(exc),
                     research_run_id=research_run_id,
                 )
+            except RateLimitLLMError as exc:
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        job = await self._owns_job(session, job_id, claim_generation)
+                        if job is not None:
+                            exhausted = job.attempt_count >= self._settings.ingestion_max_attempts
+                            # Evidence snapshot is preserved; revert stage so retry won't trigger double-billing crash guard.
+                            job.execution_stage = "evidence_collected"
+                            job.status = "failed" if exhausted else "pending"
+                            job.available_at = utc_now() + timedelta(seconds=exc.retry_after_seconds)
+                            job.last_error = str(exc)[:4000]
+                            job.locked_by = None
+                            job.lease_expires_at = None
+                        rr = await session.get(ResearchRun, research_run_id)
+                        if rr is not None:
+                            rr.status = "failed"
+                            rr.completed_at = utc_now()
+                            rr.failure_reason = str(exc)[:4000]
+                return JobExecutionOutcome(
+                    job_id=job_id,
+                    source_row_id=source_row_id,
+                    status="rate_limited",
+                    error=str(exc),
+                    research_run_id=research_run_id,
+                )
             except PermanentLLMError as exc:
                 async with self._session_factory() as session:
                     async with session.begin():
@@ -936,7 +962,7 @@ class IntelligenceWorker:
             if outcome is None:
                 break
             outcomes.append(outcome)
-            if outcome.status == "skipped_budget":
+            if outcome.status in {"skipped_budget", "rate_limited"}:
                 break
         return outcomes
 
