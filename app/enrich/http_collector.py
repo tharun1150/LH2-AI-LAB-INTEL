@@ -1,10 +1,19 @@
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+
+from app.enrich.collector_runtime import (
+    AdaptiveConcurrencyController,
+    CachedHttpPage,
+    DomainCache,
+    PerDomainLimiter,
+    domain_of_url,
+)
 
 BOUNDED_SUBPATHS = (
     "/about",
@@ -25,6 +34,7 @@ class HttpPageObservation:
     text_excerpt: str
     source_type: str  # official_website | careers_page
     collection_method: str = "httpx"
+    from_cache: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,8 +70,11 @@ async def collect_official_website_http(
     max_pages: int = 4,
     max_chars_per_page: int = 4000,
     timeout_seconds: float = 15.0,
+    cache: Optional[DomainCache] = None,
+    domain_limiter: Optional[PerDomainLimiter] = None,
+    adaptive_limiter: Optional[AdaptiveConcurrencyController] = None,
 ) -> HttpCollectionResult:
-    """Signal S1: Collect bounded public official website pages using HTTPX + BeautifulSoup."""
+    """Signal S1: Collect bounded public official website pages with optional cache and adaptive limits."""
     observations: list[HttpPageObservation] = []
     seen_final_urls: set[str] = set()
     parsed = urlsplit(homepage_url)
@@ -79,10 +92,50 @@ async def collect_official_website_http(
             for candidate in candidate_urls:
                 if len(observations) >= max_pages:
                     break
+                if cache is not None:
+                    cached = cache.get(candidate)
+                    if cached is not None:
+                        if cached.final_url not in seen_final_urls:
+                            seen_final_urls.add(cached.final_url)
+                            observations.append(
+                                HttpPageObservation(
+                                    requested_url=candidate,
+                                    final_url=cached.final_url,
+                                    canonical_url=cached.canonical_url,
+                                    page_title=cached.page_title,
+                                    text_excerpt=cached.text_excerpt,
+                                    source_type=cached.source_type,
+                                    collection_method="httpx",
+                                    from_cache=True,
+                                )
+                            )
+                        continue
                 try:
-                    resp = await client.get(candidate)
+                    if adaptive_limiter is not None and domain_limiter is not None:
+                        async with adaptive_limiter.slot():
+                            async with domain_limiter.slot(candidate):
+                                resp = await client.get(candidate)
+                    elif domain_limiter is not None:
+                        async with domain_limiter.slot(candidate):
+                            resp = await client.get(candidate)
+                    elif adaptive_limiter is not None:
+                        async with adaptive_limiter.slot():
+                            resp = await client.get(candidate)
+                    else:
+                        resp = await client.get(candidate)
+
+                    if resp.status_code == 429:
+                        if domain_limiter is not None:
+                            domain_limiter.record_throttle(domain_of_url(candidate), cooldown_seconds=15.0)
+                        if adaptive_limiter is not None:
+                            await adaptive_limiter.record_throttle()
+                        errors.append(f"{candidate}:HTTP429")
+                        continue
                     if resp.status_code >= 400:
                         continue
+                    if adaptive_limiter is not None:
+                        await adaptive_limiter.record_success()
+
                     final_url = str(resp.url)
                     if final_url in seen_final_urls:
                         continue
@@ -97,6 +150,18 @@ async def collect_official_website_http(
                         if "/careers" in final_url.lower() or "/jobs" in final_url.lower()
                         else "official_website"
                     )
+                    if cache is not None:
+                        cache.set(
+                            candidate,
+                            CachedHttpPage(
+                                final_url=final_url,
+                                canonical_url=canonical,
+                                page_title=title,
+                                text_excerpt=excerpt,
+                                source_type=source_type,
+                                cached_at=time.monotonic(),
+                            ),
+                        )
                     observations.append(
                         HttpPageObservation(
                             requested_url=candidate,
@@ -108,6 +173,10 @@ async def collect_official_website_http(
                             collection_method="httpx",
                         )
                     )
+                except httpx.TimeoutException:
+                    if adaptive_limiter is not None:
+                        await adaptive_limiter.record_throttle()
+                    errors.append(f"{candidate}:Timeout")
                 except Exception as exc:
                     errors.append(f"{candidate}:{exc.__class__.__name__}")
     except Exception as exc:

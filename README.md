@@ -110,6 +110,15 @@ CI (`.github/workflows/ci.yml`) runs the full suite against PostgreSQL 16 on eve
 
 `Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble`, matching `playwright==1.66.1` in `requirements.txt`. Always update both together.
 
+## Throughput Optimizations (Free-Tier Stack)
+Implemented inside the existing FastAPI + Neon PostgreSQL (`SKIP LOCKED`) stack with **no paid Redis/Celery/Kafka dependency**:
+- **Two-level shared Playwright pool ([app/enrich/browser.py](app/enrich/browser.py)):** Reuses one Chromium process with isolated `BrowserContext`s (`INTELLIGENCE_BROWSER_MAX_PAGES=3`), running lightweight homepage verification for every company and conditional deep subpage crawling (`/products`, `/solutions`, `/enterprise`, `/about`) only when rendered text is thin (`< 200` chars).
+- **Domain cache, per-domain limiter & adaptive concurrency ([app/enrich/collector_runtime.py](app/enrich/collector_runtime.py)):** TTL-bound canonical-URL source cache (never caches fit verdicts across companies), max `2` concurrent requests per host with `429` cooldowns, and AIMD concurrency scaling.
+- **Quota-aware LLM gateway & compact batching ([app/llm_gateway.py](app/llm_gateway.py), [app/judge.py](app/judge.py)):** Tracks RPM/TPM/daily limits, circuit-breaks `429` providers with optional OpenAI-compatible free-tier fallback (`FALLBACK_LLM_*`), and evaluates up to `5` independent companies per LLM request (retrying only missing/malformed companies).
+- **Bulk Google Sheets sync ([app/integrations/google_sheets/writer.py](app/integrations/google_sheets/writer.py)):** `batch_upsert_verdicts()` groups updates into a single `batchUpdate` and single `append` per spreadsheet.
+
+**Measured local benchmark (collection only, excluding LLM latency):** 5 real companies (`Sarvam AI`, `Krutrim`, `Neysa`, `Uniphore`, `Yellow.ai`) across all 3 live signals (`httpx`, `rss`, `playwright`) completed in **`5.48s`** (`adaptive_limit` scaled `6 → 9`; `5/5` browser-verified).
+
 ## Tool Choices & What I Would Change Next
 
 | Component | Tool Chosen | Why It Fits | What I Would Change Next |

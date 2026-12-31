@@ -71,6 +71,23 @@ class Settings(BaseSettings):
     intelligence_writeback_enabled: bool = True
     company_requirements_path: str = "company_requirements.txt"
 
+    # Optimised concurrency, caching, LLM quota gateway, and batching
+    intelligence_http_max_concurrency: int = Field(default=10, ge=1, le=64)
+    intelligence_per_domain_concurrency: int = Field(default=2, ge=1, le=8)
+    intelligence_browser_max_pages: int = Field(default=3, ge=1, le=16)
+    intelligence_domain_cache_ttl_seconds: int = Field(default=21600, ge=0)
+    intelligence_llm_batch_size: int = Field(default=5, ge=1, le=15)
+    gemini_rpm_limit: int = Field(default=10, ge=1)
+    gemini_tpm_limit: int = Field(default=200000, ge=1000)
+
+    # Optional OpenAI-compatible free-tier fallback LLM (e.g. Groq / Cerebras / OpenRouter)
+    fallback_llm_api_key: Optional[str] = None
+    fallback_llm_base_url: Optional[str] = None
+    fallback_llm_model: Optional[str] = None
+    fallback_llm_provider_name: str = "fallback"
+    fallback_llm_rpm_limit: int = Field(default=20, ge=1)
+    fallback_llm_tpm_limit: int = Field(default=100000, ge=1000)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

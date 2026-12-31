@@ -4,7 +4,9 @@ import re
 from typing import Any, Optional, Union
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+import uuid
 
 from app.core.config import get_settings
 from app.models.company_intelligence import TargetProfileModel, TargetProfileVersionModel
@@ -184,56 +186,53 @@ def get_target_profile(
 async def ensure_target_profile_persisted(
     session: AsyncSession, profile: TargetProfile
 ) -> None:
-    """Persist immutable target_profiles and target_profile_versions snapshot in PostgreSQL."""
-    existing_prof = (
-        await session.execute(
-            select(TargetProfileModel).where(TargetProfileModel.name == profile.name)
-        )
-    ).scalar_one_or_none()
-    if existing_prof is None:
-        existing_prof = TargetProfileModel(
+    """Persist immutable target_profiles and target_profile_versions atomically (race-safe)."""
+    await session.execute(
+        pg_insert(TargetProfileModel)
+        .values(
+            id=uuid.uuid4(),
             name=profile.name,
             active_version=profile.profile_version,
         )
-        session.add(existing_prof)
-        await session.flush()
-
-    existing_ver = (
+        .on_conflict_do_nothing(index_elements=[TargetProfileModel.name])
+    )
+    prof_id = (
         await session.execute(
-            select(TargetProfileVersionModel).where(
-                TargetProfileVersionModel.profile_id == existing_prof.id,
-                TargetProfileVersionModel.version == profile.profile_version,
-            )
+            select(TargetProfileModel.id).where(TargetProfileModel.name == profile.name)
         )
-    ).scalar_one_or_none()
-    if existing_ver is None:
-        session.add(
-            TargetProfileVersionModel(
-                profile_id=existing_prof.id,
-                version=profile.profile_version,
-                description=profile.description,
-                criteria=[
-                    {"key": c.key, "name": c.name, "description": c.description}
-                    for c in profile.criteria
-                ],
-                weights=profile.weights_dict(),
-                thresholds={
-                    "fit_min_score": profile.decision_rules.fit_min_score,
-                    "partial_fit_min_score": profile.decision_rules.partial_fit_min_score,
-                    "min_confidence_for_fit": profile.decision_rules.min_confidence_for_fit,
-                },
-                freshness_rules={
-                    "official_website_max_days": profile.freshness_rules.official_website_max_days,
-                    "careers_page_max_days": profile.freshness_rules.careers_page_max_days,
-                    "independent_news_max_days": profile.freshness_rules.independent_news_max_days,
-                    "press_release_max_days": profile.freshness_rules.press_release_max_days,
-                },
-                evidence_requirements={
-                    "min_criteria_covered": profile.decision_rules.min_criteria_covered,
-                    "min_independent_origins": profile.decision_rules.min_independent_origins,
-                    "require_browser_verification": profile.decision_rules.require_browser_verification,
-                    "custom_requirements": profile.custom_requirements,
-                },
-            )
+    ).scalar_one()
+
+    await session.execute(
+        pg_insert(TargetProfileVersionModel)
+        .values(
+            id=uuid.uuid4(),
+            profile_id=prof_id,
+            version=profile.profile_version,
+            description=profile.description,
+            criteria=[
+                {"key": c.key, "name": c.name, "description": c.description}
+                for c in profile.criteria
+            ],
+            weights=profile.weights_dict(),
+            thresholds={
+                "fit_min_score": profile.decision_rules.fit_min_score,
+                "partial_fit_min_score": profile.decision_rules.partial_fit_min_score,
+                "min_confidence_for_fit": profile.decision_rules.min_confidence_for_fit,
+            },
+            freshness_rules={
+                "official_website_max_days": profile.freshness_rules.official_website_max_days,
+                "careers_page_max_days": profile.freshness_rules.careers_page_max_days,
+                "independent_news_max_days": profile.freshness_rules.independent_news_max_days,
+                "press_release_max_days": profile.freshness_rules.press_release_max_days,
+            },
+            evidence_requirements={
+                "min_criteria_covered": profile.decision_rules.min_criteria_covered,
+                "min_independent_origins": profile.decision_rules.min_independent_origins,
+                "require_browser_verification": profile.decision_rules.require_browser_verification,
+                "custom_requirements": profile.custom_requirements,
+            },
         )
-        await session.flush()
+        .on_conflict_do_nothing(
+            index_elements=[TargetProfileVersionModel.profile_id, TargetProfileVersionModel.version]
+        )
+    )

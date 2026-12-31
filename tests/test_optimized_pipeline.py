@@ -1,0 +1,404 @@
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.database.session import build_async_engine, dispose_engine
+from app.enrich.browser import pick_deep_browser_link
+from app.enrich.collector_runtime import (
+    AdaptiveConcurrencyController,
+    CachedHttpPage,
+    DomainCache,
+    PerDomainLimiter,
+    canonicalize_cache_url,
+)
+from app.integrations.google_sheets.snapshot_reader import RawSnapshot, parse_sheet_values
+from app.integrations.google_sheets.writer import GoogleSheetsVerdictWriter, RESULTS_HEADERS
+from app.judge import (
+    LLMCallResult,
+    RateLimitLLMError,
+    parse_batch_verdicts_from_raw,
+)
+from app.llm_gateway import ProviderQuotaState, QuotaAwareLLMGateway
+from app.models import (
+    DataSource,
+    IntelligenceJob,
+    SheetSyncLog,
+    Verdict,
+)
+from app.modules.ingestion.repositories.run_repository import RunRepository
+from app.modules.ingestion.workers.outbox_worker import OutboxWorker
+from app.modules.ingestion.workers.reconciliation_worker import ReconciliationWorker
+from app.pipeline import IntelligenceWorker
+
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
+
+
+@pytest.mark.asyncio
+async def test_domain_cache_per_domain_limiter_and_adaptive_controller() -> None:
+    assert canonicalize_cache_url("HTTPS://Example.COM/About/") == "https://example.com/About"
+
+    cache = DomainCache(ttl_seconds=60.0)
+    assert cache.get("https://example.com/") is None
+    cache.set(
+        "https://example.com/",
+        CachedHttpPage(
+            final_url="https://example.com",
+            canonical_url="https://example.com",
+            page_title="Example",
+            text_excerpt="AI platform",
+            source_type="official_website",
+            cached_at=time.monotonic(),
+        ),
+    )
+    hit = cache.get("https://example.com")
+    assert hit is not None and hit.page_title == "Example"
+    assert cache.hits == 1 and cache.misses == 1
+
+    limiter = PerDomainLimiter(max_per_domain=2)
+    async with limiter.slot("https://example.com/a"):
+        pass
+
+    adaptive = AdaptiveConcurrencyController(min_limit=2, initial_limit=4, max_limit=6)
+    for _ in range(5):
+        await adaptive.record_success()
+    assert adaptive.current_limit == 5
+    await adaptive.record_throttle()
+    assert adaptive.current_limit == 2
+
+
+def test_pick_deep_browser_link_prefers_same_domain_product_pages() -> None:
+    hrefs = [
+        "#section",
+        "mailto:hi@example.ai",
+        "https://external.com/products",
+        "/about",
+        "/products/platform",
+    ]
+    assert pick_deep_browser_link("https://example.ai", hrefs) == "https://example.ai/products/platform"
+    assert pick_deep_browser_link("https://example.ai", ["/"]) is None
+
+
+def test_parse_batch_verdicts_isolates_missing_and_duplicate_companies() -> None:
+    def _v(cid: str) -> dict[str, Any]:
+        return {
+            "company_id": cid,
+            "is_ai_lab": True,
+            "category": "applied_ai",
+            "confidence": 0.85,
+            "summary": f"{cid} summary",
+            "reasoning": f"{cid} reasoning",
+            "criterion_assessments": [
+                {"criterion": "core_ai_product", "assessment": "supported", "score": 90, "evidence_ids": ["EV-001"]},
+                {"criterion": "b2b_enterprise_readiness", "assessment": "supported", "score": 80, "evidence_ids": ["EV-001"]},
+                {"criterion": "technical_depth", "assessment": "supported", "score": 75, "evidence_ids": ["EV-001"]},
+                {"criterion": "market_traction", "assessment": "supported", "score": 70, "evidence_ids": ["EV-001"]},
+            ],
+            "follow_up_question": "Pricing?",
+            "evidence_ids": ["EV-001"],
+        }
+
+    raw = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "results": [
+                                        _v("CMP-001"),
+                                        _v("CMP-002"),
+                                        _v("CMP-002"),  # duplicate must be flagged missing!
+                                        {"company_id": "CMP-003", "confidence": "invalid"},
+                                    ]
+                                }
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    valid, missing = parse_batch_verdicts_from_raw(raw, ["CMP-001", "CMP-002", "CMP-003", "CMP-004"])
+    assert list(valid.keys()) == ["CMP-001"]
+    assert missing == ["CMP-002", "CMP-003", "CMP-004"]
+
+
+@pytest.mark.asyncio
+async def test_quota_aware_llm_gateway_fails_over_on_rate_limit() -> None:
+    class _RateLimitedPrimary:
+        provider_name = "gemini"
+        provider_model = "primary"
+
+        async def evaluate(self, **kwargs):
+            raise RateLimitLLMError("HTTP 429", retry_after_seconds=60)
+
+        async def evaluate_batch(self, **kwargs):
+            raise RateLimitLLMError("HTTP 429", retry_after_seconds=60)
+
+    class _HealthyFallback:
+        provider_name = "groq"
+        provider_model = "fallback"
+
+        async def evaluate(self, **kwargs):
+            return LLMCallResult(
+                provider_name="groq",
+                provider_model="fallback",
+                provider_request_id="fb-1",
+                raw_response={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            )
+
+        async def evaluate_batch(self, **kwargs):
+            return await self.evaluate(**kwargs)
+
+    gateway = QuotaAwareLLMGateway(
+        [
+            (_RateLimitedPrimary(), ProviderQuotaState("gemini", "primary", rpm_limit=10, tpm_limit=100000, daily_limit=100)),
+            (_HealthyFallback(), ProviderQuotaState("groq", "fallback", rpm_limit=10, tpm_limit=100000, daily_limit=100)),
+        ],
+        max_quota_wait_seconds=0.1,
+    )
+    res = await gateway.evaluate(
+        company_name="Acme", website="https://acme.ai", evidence_package={}, profile_version=1
+    )
+    assert res.provider_name == "groq"
+    snap = gateway.snapshot()
+    assert snap["gemini:primary"]["cooldown_remaining_s"] > 0
+    assert snap["groq:fallback"]["daily_requests"] == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_upsert_verdicts_uses_single_batch_update_and_append() -> None:
+    values_api = MagicMock()
+    values_api.get.side_effect = [
+        MagicMock(execute=lambda: {"values": [RESULTS_HEADERS]}),
+        MagicMock(execute=lambda: {"values": [["Company ID"], ["CMP-001"]]}),
+    ]
+    batch_update_mock = MagicMock(execute=lambda: {})
+    append_mock = MagicMock(execute=lambda: {})
+    values_api.batchUpdate.return_value = batch_update_mock
+    values_api.append.return_value = append_mock
+
+    sheets_svc = MagicMock()
+    sheets_svc.spreadsheets.return_value.get.return_value.execute.return_value = {
+        "sheets": [{"properties": {"title": "Results"}}]
+    }
+    sheets_svc.spreadsheets.return_value.values.return_value = values_api
+
+    factory = MagicMock()
+    factory.build_sheets_writer_service.return_value = sheets_svc
+
+    writer = GoogleSheetsVerdictWriter(client_factory=factory, max_retries=0)
+    count = await writer.batch_upsert_verdicts(
+        spreadsheet_id="sheet-1",
+        worksheet_name="Results",
+        entries=[
+            ("CMP-001", ["CMP-001"] + ["x"] * (len(RESULTS_HEADERS) - 1)),
+            ("CMP-002", ["CMP-002"] + ["y"] * (len(RESULTS_HEADERS) - 1)),
+        ],
+    )
+    assert count == 2
+    values_api.batchUpdate.assert_called_once()
+    values_api.append.assert_called_once()
+
+
+@pytest.fixture(scope="module")
+def _opt_migrated_schema() -> None:
+    if not TEST_DATABASE_URL:
+        pytest.skip("TEST_DATABASE_URL not set")
+    env = {**os.environ, "DATABASE_URL": TEST_DATABASE_URL}
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True, env=env, capture_output=True)
+
+
+@pytest_asyncio.fixture(scope="function")
+async def opt_db_factory(_opt_migrated_schema):
+    engine = build_async_engine(TEST_DATABASE_URL or "", pool_size=4, max_overflow=4)
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        async with factory() as session:
+            async with session.begin():
+                await session.execute(
+                    text(
+                        "TRUNCATE TABLE "
+                        "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, signal_tasks, research_runs, "
+                        "target_profile_versions, target_profiles, "
+                        "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
+                        "sync_run_items, source_company_records, companies, "
+                        "staged_company_records, ingestion_snapshots, ingestion_runs, "
+                        "reconciliation_requests, notification_events, source_checkpoints, "
+                        "source_channels, data_sources CASCADE"
+                    )
+                )
+        await engine.dispose()
+        await dispose_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="TEST_DATABASE_URL not set")
+async def test_optimized_batch_retries_only_missing_company_and_bulk_syncs_sheet(opt_db_factory) -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url=TEST_DATABASE_URL,
+        ingestion_debounce_seconds=0,
+        intelligence_llm_batch_size=5,
+    )
+    async with opt_db_factory() as session:
+        async with session.begin():
+            src = DataSource(
+                name="LH2 Sheet",
+                provider="google_sheets",
+                spreadsheet_id="sheet-opt-1",
+                worksheet_name="Sheet1",
+                range_config={"range": "A:E"},
+                status="active",
+            )
+            session.add(src)
+            await session.flush()
+            await RunRepository().enqueue_request(
+                session, source_id=src.id, trigger_type="manual", debounce_seconds=0
+            )
+
+    class _SnapReader:
+        async def read_snapshot(self, **kwargs) -> RawSnapshot:
+            from app.database.base import utc_now
+
+            now = utc_now()
+            return parse_sheet_values(
+                spreadsheet_id=kwargs["spreadsheet_id"],
+                worksheet_name=kwargs["worksheet_name"],
+                values=[
+                    ["Company ID", "Company", "Website"],
+                    ["CMP-001", "Alpha AI", "https://alpha.ai"],
+                    ["CMP-002", "Beta AI", "https://beta.ai"],
+                    ["CMP-003", "Gamma AI", "https://gamma.ai"],
+                ],
+                source_revision="1|t1|",
+                started_read_at=now,
+                completed_read_at=now,
+                consistency_status="verified",
+            )
+
+    await ReconciliationWorker(opt_db_factory, worker_id="w-opt", snapshot_reader=_SnapReader(), settings=settings).drain()
+    assert await OutboxWorker(opt_db_factory, worker_id="ob-opt", settings=settings).drain() == 3
+
+    def _verdict_json(cid: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "is_ai_lab": True,
+            "category": "applied_ai",
+            "confidence": 0.9,
+            "summary": "Strong AI company",
+            "reasoning": "Good fit for requirements with verified browser and site signals.",
+            "criterion_assessments": [
+                {"criterion": "core_ai_product", "assessment": "supported", "score": 90, "evidence_ids": ["EV-001"]},
+                {"criterion": "b2b_enterprise_readiness", "assessment": "supported", "score": 85, "evidence_ids": ["EV-001"]},
+                {"criterion": "technical_depth", "assessment": "supported", "score": 80, "evidence_ids": ["EV-001"]},
+                {"criterion": "market_traction", "assessment": "supported", "score": 75, "evidence_ids": ["EV-001"]},
+            ],
+            "follow_up_question": "Enterprise SLA?",
+            "evidence_ids": ["EV-001"],
+        }
+        if cid is not None:
+            payload["company_id"] = cid
+        return payload
+
+    class _PartialBatchJudge:
+        provider_name = "gemini"
+        provider_model = "fake-batch"
+        batch_calls = 0
+        single_calls = 0
+
+        async def evaluate_batch(self, *, batch_items, profile_version):
+            self.batch_calls += 1
+            # Omit CMP-003 intentionally so only CMP-003 retries individually.
+            rows = [_verdict_json("CMP-001"), _verdict_json("CMP-002")]
+            return LLMCallResult(
+                provider_name="gemini",
+                provider_model="fake-batch",
+                provider_request_id="b-1",
+                raw_response={"candidates": [{"content": {"parts": [{"text": json.dumps({"results": rows})}]}}]},
+            )
+
+        async def evaluate(self, *, company_name, website, evidence_package, profile_version):
+            self.single_calls += 1
+            return LLMCallResult(
+                provider_name="gemini",
+                provider_model="fake-single",
+                provider_request_id="s-1",
+                raw_response={"candidates": [{"content": {"parts": [{"text": json.dumps(_verdict_json())}]}}]},
+            )
+
+    class _BulkWriter:
+        def __init__(self) -> None:
+            self.batch_calls = 0
+            self.written_ids: list[str] = []
+
+        async def upsert_verdict(self, **kwargs) -> None:
+            raise AssertionError("Should use batch_upsert_verdicts")
+
+        async def batch_upsert_verdicts(self, *, spreadsheet_id, worksheet_name, entries) -> int:
+            self.batch_calls += 1
+            self.written_ids.extend([sid for sid, _ in entries])
+            return len(entries)
+
+    async def _signals(name: str, url: str) -> dict[str, Any]:
+        return {
+            "http": {
+                "status": "completed",
+                "pages": [
+                    {
+                        "final_url": url,
+                        "canonical_url": url,
+                        "page_title": name,
+                        "text_excerpt": f"{name} builds core artificial intelligence enterprise APIs and research.",
+                        "source_type": "official_website",
+                        "collection_method": "httpx",
+                    }
+                ],
+            },
+            "browser": {
+                "status": "completed",
+                "collection_method": "playwright",
+                "depth": "lightweight",
+                "final_url": url,
+                "title": name,
+                "text_excerpt": f"{name} rendered enterprise AI platform.",
+            },
+            "news": [],
+            "news_meta": {"status": "completed", "error": None},
+        }
+
+    judge = _PartialBatchJudge()
+    writer = _BulkWriter()
+    outcomes = await IntelligenceWorker(
+        opt_db_factory,
+        worker_id="intel-opt",
+        settings=settings,
+        judge=judge,
+        evidence_fetcher=_signals,
+        sheet_writer=writer,
+    ).run_batch(max_jobs=10)
+
+    assert len(outcomes) == 3
+    assert all(o.status == "completed" for o in outcomes)
+    assert judge.batch_calls == 1
+    assert judge.single_calls == 1  # ONLY CMP-003 retried!
+    assert writer.batch_calls == 1  # Single bulk Sheet write!
+    assert sorted(writer.written_ids) == ["CMP-001", "CMP-002", "CMP-003"]
+
+    async with opt_db_factory() as session:
+        assert (await session.execute(select(func.count(Verdict.id)))).scalar_one() == 3
+        assert (await session.execute(select(func.count(SheetSyncLog.id)).where(SheetSyncLog.status == "synced"))).scalar_one() == 3
+        assert (await session.execute(select(func.count(IntelligenceJob.id)).where(IntelligenceJob.status == "completed"))).scalar_one() == 3

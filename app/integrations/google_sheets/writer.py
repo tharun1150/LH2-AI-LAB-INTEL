@@ -193,6 +193,96 @@ class GoogleSheetsVerdictWriter:
             max_retries=self._max_retries,
         )
 
+    def _batch_upsert_sync(
+        self,
+        *,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        entries: list[tuple[str, list[Any]]],
+    ) -> int:
+        if not entries:
+            return 0
+        sheets_service = self._client_factory.build_sheets_writer_service()
+        self._ensure_tab_and_headers(
+            sheets_service,
+            spreadsheet_id=spreadsheet_id,
+            worksheet_name=worksheet_name,
+        )
+        quoted_tab = worksheet_name.replace("'", "''")
+        end_col = _end_col_letter(len(RESULTS_HEADERS))
+        col_a = call_with_retry(
+            lambda: sheets_service.spreadsheets()
+            .values()
+            .get(spreadsheetId=spreadsheet_id, range=f"'{quoted_tab}'!A:A")
+            .execute(),
+            max_retries=self._max_retries,
+        ).get("values", [])
+
+        row_index_by_id: dict[str, int] = {}
+        for idx, row in enumerate(col_a[1:], start=2):
+            if row and str(row[0]).strip():
+                row_index_by_id[str(row[0]).strip()] = idx
+
+        updates: list[dict[str, Any]] = []
+        appends: list[list[Any]] = []
+        # Deduplicate keeping the latest row_values per source_row_id inside the batch.
+        latest_by_id: dict[str, list[Any]] = {}
+        for source_row_id, row_values in entries:
+            latest_by_id[source_row_id] = row_values
+
+        for source_row_id, row_values in latest_by_id.items():
+            existing_num = row_index_by_id.get(source_row_id)
+            if existing_num is not None:
+                updates.append(
+                    {
+                        "range": f"'{quoted_tab}'!A{existing_num}:{end_col}{existing_num}",
+                        "values": [row_values],
+                    }
+                )
+            else:
+                appends.append(row_values)
+
+        if updates:
+            call_with_retry(
+                lambda: sheets_service.spreadsheets()
+                .values()
+                .batchUpdate(
+                    spreadsheetId=spreadsheet_id,
+                    body={"valueInputOption": "RAW", "data": updates},
+                )
+                .execute(),
+                max_retries=self._max_retries,
+            )
+        if appends:
+            call_with_retry(
+                lambda: sheets_service.spreadsheets()
+                .values()
+                .append(
+                    spreadsheetId=spreadsheet_id,
+                    range=f"'{quoted_tab}'!A:{end_col}",
+                    valueInputOption="RAW",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": appends},
+                )
+                .execute(),
+                max_retries=self._max_retries,
+            )
+        return len(latest_by_id)
+
+    async def batch_upsert_verdicts(
+        self,
+        *,
+        spreadsheet_id: str,
+        worksheet_name: str,
+        entries: list[tuple[str, list[Any]]],
+    ) -> int:
+        return await asyncio.to_thread(
+            self._batch_upsert_sync,
+            spreadsheet_id=spreadsheet_id,
+            worksheet_name=worksheet_name,
+            entries=entries,
+        )
+
     async def upsert_verdict(
         self,
         *,
