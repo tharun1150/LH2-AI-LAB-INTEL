@@ -1,0 +1,50 @@
+name: Pipeline
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: lh2-pipeline
+  cancel-in-progress: false
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+      GOOGLE_DRIVE_WEBHOOK_URL: ${{ secrets.GOOGLE_DRIVE_WEBHOOK_URL }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Chromium for Playwright
+        if: env.GEMINI_API_KEY != ''
+        run: playwright install --with-deps chromium
+
+      - name: 1. Safety scan, channel renewal & staging retention
+        run: python -m scheduler.periodic_scheduler --once
+
+      - name: 2. Reconciliation worker
+        run: python -m app.modules.ingestion.workers.reconciliation_worker --once
+
+      - name: 3. Outbox dispatcher
+        run: python -m app.modules.ingestion.workers.outbox_worker --once
+
+      - name: 4. Company Intelligence Agent worker
+        if: env.GEMINI_API_KEY != ''
+        run: python -m app.pipeline --once

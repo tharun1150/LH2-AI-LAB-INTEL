@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.main import app
 
 client = TestClient(app)
@@ -28,10 +28,6 @@ def test_metrics_returns_expected_keys() -> None:
 
 
 def test_readiness_returns_503_without_database_url(monkeypatch) -> None:
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    get_settings.cache_clear()
-    try:
-        response = client.get("/health/ready")
-        assert response.status_code == 503
-    finally:
-        get_settings.cache_clear()
+    monkeypatch.setattr("app.main.get_settings", lambda: Settings(_env_file=None, database_url=None))
+    response = client.get("/health/ready")
+    assert response.status_code == 503

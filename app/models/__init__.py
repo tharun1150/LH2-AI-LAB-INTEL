@@ -1,5 +1,12 @@
 from app.models.company import Company
 from app.models.company_change_history import CompanyChangeHistory
+from app.models.company_intelligence import (
+    EvidenceRecord,
+    ResearchRun,
+    SheetSyncLog,
+    Verdict,
+    VerdictEvidence,
+)
 from app.models.ingestion_anomaly import IngestionAnomaly
 from app.models.ingestion_run import IngestionRun, IngestionSnapshot
 from app.models.intelligence_job import IntelligenceJob
@@ -15,6 +22,7 @@ __all__ = [
     "Company",
     "CompanyChangeHistory",
     "DataSource",
+    "EvidenceRecord",
     "IngestionAnomaly",
     "IngestionRun",
     "IngestionSnapshot",
@@ -22,9 +30,13 @@ __all__ = [
     "NotificationEvent",
     "OutboxEvent",
     "ReconciliationRequest",
+    "ResearchRun",
+    "SheetSyncLog",
     "SourceChannel",
     "SourceCheckpoint",
     "SourceCompanyRecord",
     "StagedCompanyRecord",
     "SyncRunItem",
+    "Verdict",
+    "VerdictEvidence",
 ]

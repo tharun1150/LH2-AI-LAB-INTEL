@@ -125,6 +125,7 @@ async def _clean_tables(db_session_factory):
             await session.execute(
                 text(
                     "TRUNCATE TABLE "
+                    "sheet_sync_logs, verdict_evidence, verdicts, evidence_records, research_runs, "
                     "ingestion_anomalies, intelligence_jobs, outbox_events, company_change_history, "
                     "sync_run_items, source_company_records, companies, "
                     "staged_company_records, ingestion_snapshots, ingestion_runs, "
@@ -167,6 +168,11 @@ async def test_alembic_roundtrip_creates_all_15_tables(db_session_factory) -> No
         "outbox_events",
         "intelligence_jobs",
         "ingestion_anomalies",
+        "research_runs",
+        "evidence_records",
+        "verdicts",
+        "verdict_evidence",
+        "sheet_sync_logs",
     }
     async with db_session_factory() as session:
         result = await session.execute(
@@ -406,18 +412,34 @@ async def test_schema_drift_and_row_drop_anomaly_hold_deletions(db_session_facto
         await dispose_engine()
         get_settings.cache_clear()
 
-    # Schema drift: extra/renamed column blocks sync cleanly and records schema_change anomaly.
-    drifted_sheet = [
+    # Compatible extra column: allowed with warning anomaly.
+    extra_col_sheet = [
         ["Company ID", "Company", "Website", "Unexpected Column"],
         ["LH2-001", "Company 1", "company1.com", "val"],
     ]
     async with db_session_factory() as session:
         async with session.begin():
             await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
-    drift_outcome = await ReconciliationWorker(
+    compat_outcome = await ReconciliationWorker(
         db_session_factory,
         worker_id="s3",
-        snapshot_reader=FakeSnapshotReader(drifted_sheet, revision="r3"),
+        snapshot_reader=FakeSnapshotReader(extra_col_sheet, revision="3|t3|"),
+        settings=settings,
+    ).run_once()
+    assert compat_outcome is not None and compat_outcome.status == "completed"
+
+    # Breaking schema change (missing required 'website' column): blocked with critical anomaly.
+    breaking_sheet = [
+        ["Company ID", "Company"],
+        ["LH2-001", "Company 1"],
+    ]
+    async with db_session_factory() as session:
+        async with session.begin():
+            await run_repo.enqueue_request(session, source_id=source.id, trigger_type="scheduled")
+    drift_outcome = await ReconciliationWorker(
+        db_session_factory,
+        worker_id="s4",
+        snapshot_reader=FakeSnapshotReader(breaking_sheet, revision="4|t4|"),
         settings=settings,
     ).run_once()
     assert drift_outcome is not None and drift_outcome.status == "failed"
@@ -428,7 +450,7 @@ async def test_schema_drift_and_row_drop_anomaly_hold_deletions(db_session_facto
                 select(IngestionAnomaly).where(IngestionAnomaly.anomaly_type == "schema_change")
             )
         ).scalars().all()
-        assert len(schema_anomalies) == 1
+        assert {"warning", "critical"} <= {a.severity for a in schema_anomalies}
 
 
 async def test_api_failure_retries_without_deleting_and_webhook_debounce(db_session_factory, monkeypatch) -> None:

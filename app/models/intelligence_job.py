@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -14,7 +15,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base, utc_now
@@ -30,6 +31,17 @@ class IntelligenceJob(Base):
         CheckConstraint(
             "status IN ('pending', 'running', 'completed', 'failed')",
             name="status",
+        ),
+        CheckConstraint(
+            "execution_stage IN ("
+            "'queued', 'evidence_collected', 'request_started', "
+            "'response_received', 'result_persisted', 'ambiguous_timeout'"
+            ")",
+            name="execution_stage",
+        ),
+        CheckConstraint(
+            "sheet_writeback_status IN ('pending', 'written', 'skipped', 'failed')",
+            name="sheet_writeback_status",
         ),
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
         Index(
@@ -73,6 +85,36 @@ class IntelligenceJob(Base):
     )
     locked_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    execution_stage: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="queued", server_default="queued"
+    )
+    provider_name: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    provider_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    provider_request_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    evidence_snapshot: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    llm_raw_response: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    verdict: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    sheet_writeback_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending", server_default="pending"
+    )
+    sheet_written_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    request_started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    response_received_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    result_persisted_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

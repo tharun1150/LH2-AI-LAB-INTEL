@@ -14,13 +14,16 @@ from app.integrations.google_sheets.client import (
     PermanentGoogleAPIError,
     TransientGoogleAPIError,
 )
+from app.integrations.google_sheets.revision import parse_drive_version
 from app.integrations.google_sheets.snapshot_reader import (
     GoogleSheetsSnapshotReader,
+    REQUIRED_CANONICAL_HEADERS,
     SnapshotReader,
 )
 from app.models.ingestion_anomaly import IngestionAnomaly
 from app.models.ingestion_run import IngestionRun
 from app.models.reconciliation_request import ReconciliationRequest
+from app.models.spreadsheet_source import SourceCheckpoint
 from app.modules.ingestion.repositories.run_repository import RunRepository
 from app.modules.ingestion.repositories.source_repository import SourceRepository
 from app.modules.ingestion.repositories.staging_repository import StagingRepository
@@ -161,27 +164,40 @@ class ReconciliationService:
                 started_monotonic=started_monotonic,
             )
 
-        # Schema versioning guard: block sync & deletions if headers changed unexpectedly.
+        # Schema versioning guard: block on missing required columns; warn & continue on compatible extra columns.
+        compatible_schema_warning: Optional[dict[str, object]] = None
         if expected_schema_hash is not None and raw_snapshot.schema_hash != expected_schema_hash:
-            return await self._handle_failure(
-                run_id=run_id,
-                request_id=request.id,
-                source_id=request.source_id,
-                error_code="SCHEMA_VALIDATION_FAILED",
-                error_message=(
-                    f"Source schema hash changed from {expected_schema_hash} "
-                    f"to {raw_snapshot.schema_hash}; update schema mapping to proceed"
-                ),
-                retryable=False,
-                retry_after_seconds=None,
-                started_monotonic=started_monotonic,
-                anomaly_type="schema_change",
-                anomaly_details={
-                    "expected_schema_hash": expected_schema_hash,
-                    "observed_schema_hash": raw_snapshot.schema_hash,
-                    "observed_headers": list(raw_snapshot.headers),
-                },
-            )
+            effective_required = required_columns or list(REQUIRED_CANONICAL_HEADERS)
+            missing_required = [
+                col for col in effective_required if col not in raw_snapshot.headers
+            ]
+            if missing_required:
+                return await self._handle_failure(
+                    run_id=run_id,
+                    request_id=request.id,
+                    source_id=request.source_id,
+                    error_code="SCHEMA_VALIDATION_FAILED",
+                    error_message=(
+                        f"Breaking schema change: missing required columns {missing_required}"
+                    ),
+                    retryable=False,
+                    retry_after_seconds=None,
+                    started_monotonic=started_monotonic,
+                    anomaly_type="schema_change",
+                    anomaly_details={
+                        "expected_schema_hash": expected_schema_hash,
+                        "observed_schema_hash": raw_snapshot.schema_hash,
+                        "observed_headers": list(raw_snapshot.headers),
+                        "missing_required_columns": missing_required,
+                        "compatible": False,
+                    },
+                )
+            compatible_schema_warning = {
+                "expected_schema_hash": expected_schema_hash,
+                "observed_schema_hash": raw_snapshot.schema_hash,
+                "observed_headers": list(raw_snapshot.headers),
+                "compatible": True,
+            }
 
         rows_received = len(prepared_rows)
         rows_valid = sum(1 for r in prepared_rows if r.validation_status == "valid")
@@ -277,6 +293,58 @@ class ReconciliationService:
                             source_id=request.source_id,
                             worker_id=worker_id,
                             claim_generation=claim_generation,
+                        )
+                    checkpoint = await session.get(SourceCheckpoint, request.source_id)
+                    if checkpoint is not None:
+                        committed_ver = parse_drive_version(checkpoint.last_processed_revision)
+                        incoming_ver = parse_drive_version(snapshot.source_revision_after)
+                        if (
+                            committed_ver is not None
+                            and incoming_ver is not None
+                            and incoming_ver < committed_ver
+                        ):
+                            logger.warning(
+                                "Rejecting stale snapshot older than committed checkpoint",
+                                extra={
+                                    "run_id": str(run_id),
+                                    "committed_version": committed_ver,
+                                    "incoming_version": incoming_ver,
+                                },
+                            )
+                            await self._run_repo.update_run_status(
+                                session,
+                                run_id=run_id,
+                                status="failed",
+                                error_code="STALE_SNAPSHOT_VERSION",
+                                error_message=(
+                                    f"Incoming Drive version {incoming_ver} is older than "
+                                    f"committed version {committed_ver}"
+                                ),
+                                completed_at=utc_now(),
+                            )
+                            await self._run_repo.complete_request(
+                                session,
+                                request_id=request.id,
+                                rerun_debounce_seconds=self._settings.ingestion_debounce_seconds,
+                            )
+                            return ReconciliationOutcome(
+                                run_id=run_id,
+                                source_id=request.source_id,
+                                status="skipped_locked",
+                                error="Stale snapshot version",
+                            )
+                    if compatible_schema_warning is not None:
+                        session.add(
+                            IngestionAnomaly(
+                                id=uuid.uuid4(),
+                                source_id=request.source_id,
+                                run_id=run_id,
+                                anomaly_type="schema_change",
+                                severity="warning",
+                                details=compatible_schema_warning,
+                                status="open",
+                                created_at=utc_now(),
+                            )
                         )
                     db_run = await session.get(IngestionRun, run_id)
                     assert db_run is not None

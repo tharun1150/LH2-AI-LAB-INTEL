@@ -23,6 +23,19 @@ class DriveRevisionMarker:
         )
 
 
+def parse_drive_version(token: Optional[str]) -> Optional[int]:
+    """Extract numeric Drive files.version from a composite token if present."""
+    if not token:
+        return None
+    first = token.split("|", 1)[0].strip()
+    if not first:
+        return None
+    try:
+        return int(first)
+    except ValueError:
+        return None
+
+
 def capture_drive_revision(
     drive_service: Any,
     spreadsheet_id: str,

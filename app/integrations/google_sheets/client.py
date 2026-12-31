@@ -18,6 +18,11 @@ GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/drive.metadata.readonly",
 ]
 
+GOOGLE_WRITE_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+]
+
 TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
 
 
@@ -102,8 +107,8 @@ class GoogleClientFactory:
         self._settings = settings or get_settings()
         self._credentials: Optional[service_account.Credentials] = None
 
-    def _get_credentials(self) -> service_account.Credentials:
-        if self._credentials is not None:
+    def _get_credentials(self, *, write: bool = False) -> service_account.Credentials:
+        if not write and self._credentials is not None:
             return self._credentials
         raw_json = self._settings.google_service_account_json
         if not raw_json:
@@ -114,13 +119,17 @@ class GoogleClientFactory:
             raise PermanentGoogleAPIError(
                 "GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON"
             ) from exc
-        self._credentials = service_account.Credentials.from_service_account_info(
-            info, scopes=GOOGLE_SCOPES
-        )
-        return self._credentials
+        scopes = GOOGLE_WRITE_SCOPES if write else GOOGLE_SCOPES
+        creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+        if not write:
+            self._credentials = creds
+        return creds
 
     def build_sheets_service(self) -> Any:
-        return build("sheets", "v4", credentials=self._get_credentials(), cache_discovery=False)
+        return build("sheets", "v4", credentials=self._get_credentials(write=False), cache_discovery=False)
+
+    def build_sheets_writer_service(self) -> Any:
+        return build("sheets", "v4", credentials=self._get_credentials(write=True), cache_discovery=False)
 
     def build_drive_service(self) -> Any:
-        return build("drive", "v3", credentials=self._get_credentials(), cache_discovery=False)
+        return build("drive", "v3", credentials=self._get_credentials(write=False), cache_discovery=False)

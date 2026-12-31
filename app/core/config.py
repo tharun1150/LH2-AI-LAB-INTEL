@@ -54,12 +54,21 @@ class Settings(BaseSettings):
     ingestion_max_invalid_spike_ratio: float = Field(default=0.25, gt=0.0, le=1.0)
     ingestion_max_duplicate_spike_count: int = Field(default=5, ge=1)
     intelligence_target_profile_version: int = Field(default=1, ge=1)
-    ingestion_channel_renew_before_seconds: int = Field(default=3600, ge=60)
-    ingestion_channel_ttl_seconds: int = Field(default=604800, ge=300)
+    # Drive files.watch max expiration is 24 hours (86400s).
+    ingestion_channel_renew_before_seconds: int = Field(default=7200, ge=60)
+    ingestion_channel_ttl_seconds: int = Field(default=86400, ge=300, le=86400)
     ingestion_staging_retention_days: int = Field(default=14, ge=1)
 
-    # Upcoming steps (unused by ingestion core)
+    # Company Intelligence Agent (Gemini + Playwright + News RSS)
     gemini_api_key: Optional[str] = None
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_api_timeout_seconds: int = Field(default=60, ge=5)
+    intelligence_max_evidence_chars: int = Field(default=16000, ge=1000)
+    intelligence_max_jobs_per_run: int = Field(default=10, ge=1)
+    intelligence_max_llm_calls_per_day: int = Field(default=100, ge=1)
+    intelligence_max_llm_calls_per_company_day: int = Field(default=3, ge=1)
+    intelligence_writeback_worksheet: str = "Results"
+    intelligence_writeback_enabled: bool = True
 
 
 @lru_cache(maxsize=1)
