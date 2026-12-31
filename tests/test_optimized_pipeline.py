@@ -621,3 +621,43 @@ def test_dynamic_news_queries_and_local_tier_assignment() -> None:
     assert snap["groq:openai/gpt-oss-120b"]["tier"] == 1
     assert snap["ollama:qwen2.5:3b"]["tier"] == 2
     assert snap["ollama:qwen2.5:3b"]["max_batch_size"] == 1
+
+
+def test_verdict_clamps_long_lists_and_matches_criterion_display_names() -> None:
+    from app.core.target_profile import DEFAULT_TARGET_PROFILE
+    from app.judge import CompanyVerdict, compute_backend_verdict
+
+    verdict = CompanyVerdict.model_validate(
+        {
+            "is_ai_lab": False,
+            "category": "applied_ai",
+            "confidence": 0.85,
+            "summary": "Mature B2B applied AI platform.",
+            "reasoning": "Strong enterprise traction and AI product integration.",
+            "criterion_assessments": [
+                {"criterion": "Core AI Product or Research", "assessment": "supported", "score": 75, "evidence_ids": ["EV-001"]},
+                {"criterion": "B2B & Enterprise Readiness", "assessment": "supported", "score": 90, "evidence_ids": ["EV-001"]},
+                {"criterion": "Technical Depth & Research Signals", "assessment": "partially_supported", "score": 50, "evidence_ids": ["EV-001"]},
+                {"criterion": "Independent Market & News Signals", "assessment": "supported", "score": 85, "evidence_ids": ["EV-001"]},
+            ],
+            "follow_up_question": "What AI deployment metrics exist?",
+            "key_signals": [f"Signal {i}" for i in range(12)],
+            "risks": [f"Risk {i}" for i in range(10)],
+            "missing_information": [f"Missing {i}" for i in range(15)],
+            "evidence_ids": ["EV-001"],
+        }
+    )
+    assert len(verdict.key_signals) == 8
+    assert len(verdict.risks) == 8
+    assert len(verdict.missing_information) == 12
+
+    dec = compute_backend_verdict(
+        verdict=verdict,
+        profile=DEFAULT_TARGET_PROFILE,
+        valid_evidence_ids={"EV-001"},
+        browser_verified=True,
+        has_conflicts=False,
+    )
+    assert dec.backend_score == 75.75
+    assert dec.fit_score == 76
+    assert dec.fit == "fit"

@@ -119,7 +119,7 @@ class OutboxWorker:
                                         profile_version=profile_version,
                                         idempotency_key=job_key,
                                         status="pending",
-                                        priority=10 if job_type == "initial_research" else 5,
+                                        priority=15 if job_type in {"refresh", "re_evaluation"} else 10,
                                         attempt_count=0,
                                         available_at=now,
                                         created_at=now,
