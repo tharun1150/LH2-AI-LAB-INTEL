@@ -109,3 +109,14 @@ CI (`.github/workflows/ci.yml`) runs the full suite against PostgreSQL 16 on eve
 ## Docker
 
 `Dockerfile` uses `mcr.microsoft.com/playwright/python:v1.66.1-noble`, matching `playwright==1.66.1` in `requirements.txt`. Always update both together.
+
+## Tool Choices & What I Would Change Next
+
+| Component | Tool Chosen | Why It Fits | What I Would Change Next |
+|---|---|---|---|
+| **API & Workers** | FastAPI + Python 3.12 | Async I/O, Pydantic schema validation, clean OpenAPI `/docs` out of the box | Split long-running Playwright workers from the 512 MB Render Free web dyno into an always-on worker queue when moving off free tier |
+| **Database & Migrations** | Neon PostgreSQL + SQLAlchemy 2 + Alembic | Free-tier Postgres with transactional outbox, row-level locks (`SKIP LOCKED`), lease fencing, and strict audit history | Add partition/archiving policy for `staged_company_records` and `evidence_records` at high volume (10k+ companies) |
+| **Browser Automation** | Playwright (headless Chromium) | Real DOM rendering on JS-heavy company sites with clean failure reporting (never faked with `httpx`) | Add a bounded worker semaphore pool to run multiple companies concurrently while isolating Chromium memory |
+| **HTTP & News Signals** | HTTPX + BeautifulSoup + Google News RSS | Fast, zero-cost retrieval of official subpages plus independent third-party coverage with press-wire origin deduplication | Add full article fetching with Playwright fallback on JS newsrooms and configurable multi-query news search |
+| **LLM Judge** | Gemini 2.5 Flash (`gemini-2.5-flash`) | Free-tier API credits, JSON response mode, fast analytical reasoning backed by strict `EV-ID` citation checks | Add multi-provider routing and semantic embeddings for cross-company evidence deduplication |
+| **Scheduling & CI** | GitHub Actions (`ci.yml`, `pipeline.yml`) + Render | Automated `pytest` + Postgres verification on every push, unattended cron pipeline runs, and real live URL hosting | Increase trigger frequency beyond 30 min via event-driven Cloud Run / webhook worker execution so new Sheet rows finish in under 1 minute |
