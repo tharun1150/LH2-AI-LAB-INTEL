@@ -31,13 +31,6 @@ def _detect_blocked_reason(status_code: Optional[int], title: str, body_text: st
     return None
 
 
-async def _abort_heavy_assets(route: Any) -> None:
-    if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
-        await route.abort()
-    else:
-        await route.continue_()
-
-
 async def _allow_safe_browser_request(route: Any) -> None:
     if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
         await route.abort()
@@ -154,7 +147,7 @@ class SharedBrowserPool:
         async with self._sem:
             try:
                 browser = await self._ensure_browser()
-                context = await browser.new_context()
+                context = await browser.new_context(service_workers="block")
                 try:
                     page = await context.new_page()
                     await page.route("**/*", _allow_safe_browser_request)

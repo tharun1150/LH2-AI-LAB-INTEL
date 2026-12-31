@@ -58,6 +58,8 @@ async def is_safe_public_http_url(raw_url: str) -> bool:
         addresses = tuple({info[4][0].split("%", 1)[0] for info in infos})
         if not addresses:
             return False
+        if len(_dns_cache) >= 2048:
+            _dns_cache.clear()
         _dns_cache[hostname] = (now + _DNS_CACHE_TTL_SECONDS, addresses)
 
     try:

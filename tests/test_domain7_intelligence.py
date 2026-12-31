@@ -586,19 +586,22 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory, monk
     assert written_map["Reasoning"] == "Strong evidence across all criteria."
 
     # Query endpoints return the persisted company, separated signals, evidence, and verdict.
+    monkeypatch.setattr("app.core.security.get_settings", lambda: settings)
     app.dependency_overrides[get_runtime_session_factory] = lambda: db_factory
     app.dependency_overrides[get_runtime_settings] = lambda: settings
+    headers = {"X-Admin-API-Key": "test-domain7-key"}
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as api:
-            companies_res = await api.get("/api/v1/companies")
+            assert (await api.get("/api/v1/companies")).status_code == 401
+            companies_res = await api.get("/api/v1/companies", headers=headers)
             assert companies_res.status_code == 200
             assert companies_res.json()["count"] == 1
             record_uuid = companies_res.json()["items"][0]["source_record_id"]
             assert companies_res.json()["items"][0]["latest_verdict"]["fit"] == "fit"
 
-            detail_res = await api.get(f"/api/v1/companies/{record_uuid}")
+            detail_res = await api.get(f"/api/v1/companies/{record_uuid}", headers=headers)
             assert detail_res.status_code == 200
             detail = detail_res.json()
             assert len(detail["signal_tasks"]) == 3
@@ -606,12 +609,12 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory, monk
             assert detail["verdict"]["follow_up_question"] == "Key enterprise SLA tiers?"
             assert detail["sheet_sync_logs"][0]["status"] == "synced"
 
-            verdicts_res = await api.get("/api/v1/verdicts?fit=fit")
+            verdicts_res = await api.get("/api/v1/verdicts?fit=fit", headers=headers)
             assert verdicts_res.status_code == 200
             assert verdicts_res.json()["count"] == 1
             assert verdicts_res.json()["items"][0]["follow_up_question"] == "Key enterprise SLA tiers?"
 
-            live_res = await api.get("/api/v1/dashboard/live?fit=fit")
+            live_res = await api.get("/api/v1/dashboard/live?fit=fit", headers=headers)
             assert live_res.status_code == 200
             live = live_res.json()
             assert live["sheet"]["sheet_url"].startswith("https://docs.google.com/spreadsheets/d/")
@@ -631,12 +634,12 @@ async def test_full_hardened_domain7_pipeline_drain_and_retries(db_factory, monk
             assert live["items"][0]["sheet_sync_status"] == "synced"
             assert live["items"][0]["browser_verification"] == "verified"
 
-            empty_fit_res = await api.get("/api/v1/dashboard/live?fit=not_fit")
+            empty_fit_res = await api.get("/api/v1/dashboard/live?fit=not_fit", headers=headers)
             assert empty_fit_res.status_code == 200
             assert empty_fit_res.json()["count"] == 0
             assert empty_fit_res.json()["items"] == []
 
-            missing_res = await api.get(f"/api/v1/companies/{uuid.uuid4()}")
+            missing_res = await api.get(f"/api/v1/companies/{uuid.uuid4()}", headers=headers)
             assert missing_res.status_code == 404
     finally:
         app.dependency_overrides.clear()
@@ -834,7 +837,8 @@ async def test_sheet_probe_and_background_pipeline_start(db_factory, monkeypatch
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as api:
-            st_res = await api.get("/api/v1/dashboard/sheet-status?force=true")
+            assert (await api.get("/api/v1/dashboard/sheet-status")).status_code == 401
+            st_res = await api.get("/api/v1/dashboard/sheet-status?force=true", headers=headers)
             assert st_res.status_code == 200
             st_json = st_res.json()
             assert st_json["new_count"] == 1
@@ -846,7 +850,7 @@ async def test_sheet_probe_and_background_pipeline_start(db_factory, monkeypatch
             assert run_res.status_code == 202
             assert run_res.json()["status"] == "accepted"
 
-            st_after = await api.get("/api/v1/dashboard/sheet-status")
+            st_after = await api.get("/api/v1/dashboard/sheet-status", headers=headers)
             assert st_after.status_code == 200
             assert st_after.json()["active_run"]["reconcile_active"] is True
     finally:
